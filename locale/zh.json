@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "配置同步",
+    "description": "把选定的 DeepSeek Harness 设置加密存到 WebDAV。在插件详情中预览差异，确认后上传或下载。"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Settings sync",
+    "description": "Sync selected DeepSeek Harness settings through an encrypted WebDAV snapshot. Review changes on the plugin page before uploading or downloading."
+  }
+}

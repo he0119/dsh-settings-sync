@@ -1,0 +1,79 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { ManualSyncInput, ManualSyncResult } from './sync.ts'
+import { SyncError } from './error.ts'
+
+const PATH = '/api/dsh-settings-sync/run'
+const MAX_BODY_BYTES = 1024
+
+function json(res: ServerResponse, status: number, body: ManualSyncResult | { summary: string } | { error: string }) {
+  if (res.destroyed) return
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(JSON.stringify(body))
+}
+
+async function readJson(req: IncomingMessage, limit = MAX_BODY_BYTES): Promise<unknown> {
+  let size = 0
+  const chunks: Buffer[] = []
+  for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    size += chunk.length
+    if (size > limit) return undefined
+    chunks.push(chunk)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString())
+  } catch {
+    return undefined
+  }
+}
+
+export interface SyncRoute {
+  kind: 'exact'
+  path: string
+  auth: 'required'
+  handler(req: IncomingMessage, res: ServerResponse): Promise<void>
+}
+
+export type RunWebSync = (input: ManualSyncInput, signal: AbortSignal, channel: 'web') => Promise<ManualSyncResult>
+
+export function registerSyncRoute(webServer: { register(route: SyncRoute): () => void },
+  runSync: RunWebSync, autoStatus?: () => string) {
+  return webServer.register({
+    kind: 'exact', path: PATH, auth: 'required',
+    async handler(req, res) {
+      const readStatus = req.method === 'GET' && autoStatus !== undefined
+      if (req.method !== 'POST' && !readStatus) {
+        res.setHeader('allow', autoStatus ? 'GET, POST' : 'POST')
+        return json(res, 405, { error: '请求方式无效。' })
+      }
+      const site = req.headers['sec-fetch-site']
+      if ((site && site !== 'same-origin') || req.headers['x-dsh-settings-sync'] !== '1') {
+        return json(res, 403, { error: '请从 DSH 插件详情页发起同步。' })
+      }
+      if (readStatus) return json(res, 200, { summary: autoStatus() })
+      if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json') {
+        return json(res, 415, { error: '同步请求需要使用 JSON。' })
+      }
+      const cancellation = new AbortController()
+      res.once('close', () => cancellation.abort())
+      try {
+        const input = await readJson(req)
+        const direction = input && typeof input === 'object' && 'direction' in input ? input.direction : undefined
+        const confirmation = input && typeof input === 'object' && 'confirmation' in input ? input.confirmation : undefined
+        if ((direction !== 'push' && direction !== 'pull') ||
+            (confirmation !== undefined && (typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)))) {
+          return json(res, 400, { error: '同步请求格式无效。' })
+        }
+        const result = await runSync({ direction, confirmation }, cancellation.signal, 'web')
+        return json(res, 200, result)
+      } catch (error) {
+        if (!cancellation.signal.aborted) {
+          const message = error instanceof SyncError ? error.message : '同步请求未能完成。请检查设置后重新预览。'
+          return json(res, error instanceof SyncError ? 422 : 500, { error: message })
+        }
+      }
+    },
+  })
+}

@@ -1,0 +1,3 @@
+- insert:
+    - id: settings-sync
+      name: '@he0119/dsh-settings-sync'
