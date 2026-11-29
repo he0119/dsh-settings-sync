@@ -4,6 +4,13 @@
   "description": "通过 WebDAV 在设备之间同步选定的 DeepSeek Harness 设置。",
   "type": "module",
   "packageManager": "pnpm@12.21.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/he0119/dsh-settings-sync.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": {
       "types": "./lib/types/index.d.ts",

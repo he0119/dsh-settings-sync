@@ -1,6 +1,6 @@
 # 开发配置同步插件
 
-安装、配置和使用见 [README](../README.md)，协作约定见 [AGENTS.md](../AGENTS.md)，构建和同步的取舍见 [决策记录](../.agents/notes/AGENTS.md)。
+安装、配置和使用见 [README](../README.md)，协作约定见 [AGENTS.md](../AGENTS.md)，构建和同步的取舍见 [决策记录](../.agents/notes/AGENTS.md)。版本发布见 [发布说明](releasing.md)。
 
 ## 本地命令
 

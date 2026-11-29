@@ -1,0 +1,98 @@
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/setup@v3
+        with:
+          runtime: node@24.22.3
+          cache: true
+          install: false
+
+      - name: 校验发布标签
+        id: version
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync } from 'node:fs'
+          const { name, version, repository } = JSON.parse(readFileSync('package.json', 'utf8'))
+          const tag = process.env.GITHUB_REF_NAME
+          const prerelease = version.includes('-')
+          if (!/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$/.test(tag) || tag !== `v${version}`) {
+            throw new Error(`标签 ${tag} 与 package.json 版本 ${version} 不匹配。`)
+          }
+          if (repository.url !== `git+${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}.git`) {
+            throw new Error('package.json 中的仓库地址必须与发布仓库一致。')
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, `package=${name}\nversion=${version}\nprerelease=${prerelease}\nchannel=${prerelease ? 'next' : 'latest'}\n`)
+          NODE
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+
+      - name: 检查 npm 上的版本
+        id: registry
+        env:
+          PACKAGE: ${{ steps.version.outputs.package }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if result="$(pnpm view "${PACKAGE}@${VERSION}" version --registry=https://registry.npmjs.org/ --json 2>&1)"; then
+            if ! node -e 'if (JSON.parse(process.argv[1]) !== process.argv[2]) process.exit(1)' "$result" "$VERSION"; then
+              echo "::error::npm 返回了意外的版本查询结果。"
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif grep -Eq "ERR_PNPM_FETCH_404|ERR_PNPM_PACKAGE_NOT_FOUND|E404" <<< "$result"; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::查询 npm 版本失败，请检查 Registry 状态。"
+            exit 1
+          fi
+
+      - name: 安装锁定的依赖
+        if: steps.registry.outputs.exists == 'false'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: 发布到 npm
+        if: steps.registry.outputs.exists == 'false'
+        env:
+          CHANNEL: ${{ steps.version.outputs.channel }}
+        run: pnpm publish --provenance --access public --no-git-checks --tag "$CHANNEL" --registry=https://registry.npmjs.org/
+
+      - name: 创建 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ steps.version.outputs.package }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            exit 0
+          fi
+          args=(--verify-tag --generate-notes --notes "[npm 上的 ${PACKAGE}@${VERSION}](https://www.npmjs.com/package/${PACKAGE}/v/${VERSION})")
+          if [ "$PRERELEASE" = true ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}"
