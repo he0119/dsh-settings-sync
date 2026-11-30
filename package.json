@@ -4,9 +4,23 @@
   "description": "通过 WebDAV 在设备之间同步选定的 DeepSeek Harness 设置。",
   "type": "module",
   "packageManager": "pnpm@12.23.0",
+  "main": "lib/index.js",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "settings",
+    "sync",
+    "webdav"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/he0119/dsh-settings-sync.git"
+  },
+  "homepage": "https://github.com/he0119/dsh-settings-sync",
+  "bugs": {
+    "url": "https://github.com/he0119/dsh-settings-sync/issues"
   },
   "publishConfig": {
     "access": "public"
@@ -27,7 +41,9 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "README.en.md",
+    "LICENSE"
   ],
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
