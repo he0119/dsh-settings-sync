@@ -4,22 +4,30 @@ Upload and download selected DeepSeek Harness (DSH) settings between two devices
 the changes and confirm the write in the plugin detail page in the web UI. The remote file is
 encrypted with AES-256-GCM.
 
-## Install and configure
+## Install
 
-1. 1. When installing from source, use Node.js 24.22.3 on both devices: run `pnpm install` and `pnpm
-   build` in the plugin directory, then open **Plugins → Add plugin** in DSH and enter the absolute
-   path of the plugin directory. Supports DSH `0.2.3-alpha.3`; the host must provide the `settings`
-   and `tools` services. 2. Create a directory for the snapshots on the WebDAV server. Generate a
-   key once in a terminal with `openssl rand -hex 32` and enter the same "sync encryption key" in
-   the plugin detail page on both devices. You can also provide it through the local credential
-   store or the `DSH_SETTINGS_SYNC_KEY` environment variable at startup. 3. In the plugin detail
-   page on both devices, find "Sync settings" and enter an HTTPS WebDAV directory URL ending in `/`.
-   The plugin uses `dsh-settings.bin` inside that directory; you can also keep using the full URL of
-   an existing file. When the server needs a login, fill in the user name and password, then click
-   "Save settings". The password is stored in the DSH credential store; leaving it blank keeps the
-   saved password. With the startup environment you can keep providing the password through
-   `DSH_SETTINGS_SYNC_PASSWORD`. The synced fields `fields` can be set in the configuration patch
-   `cordis.patch.yml` as in the example below.
+Requires DSH `0.2.3-alpha.3` or newer; install it on both devices.
+
+```sh
+npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
+```
+
+`web` is the profile name; use yours, then restart it (`npx @deepseek-ai/dsh@alpha web`).
+
+## Configure
+
+Create a directory for the snapshots on the WebDAV server. Generate a key once in a terminal with
+`openssl rand -hex 32` and enter the same "sync encryption key" in the plugin detail page on both
+devices. You can also provide it through the local credential store or the
+`DSH_SETTINGS_SYNC_KEY` environment variable at startup.
+
+In the plugin detail page on both devices, find "Sync settings" and enter an HTTPS WebDAV
+directory URL ending in `/`. The plugin uses `dsh-settings.bin` inside that directory; you can also
+keep using the full URL of an existing file. When the server needs a login, fill in the user name
+and password, then click "Save settings". The password is stored in the DSH credential store;
+leaving it blank keeps the saved password. With the startup environment you can keep providing the
+password through `DSH_SETTINGS_SYNC_PASSWORD`. The synced fields `fields` can be set in the
+configuration patch `cordis.patch.yml` as in the example below.
 
 ```yaml
 - id: settings-sync

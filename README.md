@@ -2,11 +2,21 @@
 
 通过 WebDAV 在两台设备之间上传和下载选定的 DeepSeek Harness（DSH）设置。在网页端的插件详情里查看改动并确认写入。远端文件使用 AES-256-GCM 加密。
 
-## 安装和配置
+## 安装
 
-1. 从源码安装时，在两台设备上使用 Node.js 24.22.3，先在插件目录运行 `pnpm install` 和 `pnpm build`。然后在 DSH 中打开 **插件 → 添加插件**，输入插件目录的绝对路径。支持 DSH `0.2.3-alpha.3`，宿主需要提供 `settings` 和 `tools` 服务。
-2. 在 WebDAV 服务器上创建存放快照的目录。可在终端用 `openssl rand -hex 32` 生成一次密钥，在两台设备的插件详情页填写同一份「同步加密密钥」。也可以通过本机凭据存储或启动环境设置 `DSH_SETTINGS_SYNC_KEY`。
-3. 在两台设备的插件详情页找到「同步配置」，填写以 `/` 结尾的 HTTPS WebDAV 目录地址。插件会使用目录下的 `dsh-settings.bin`，也可以沿用已有的完整文件地址。服务器需要登录时，同时填写用户名和密码，再点击「保存设置」。密码保存在 DSH 凭据存储中，留空会保留已保存的密码。使用启动环境时可继续通过 `DSH_SETTINGS_SYNC_PASSWORD` 提供密码。同步字段 `fields` 可在配置补丁 `cordis.patch.yml` 中按下例设置。
+需要 DSH `0.2.3-alpha.3` 及以上，两台设备各装一次。
+
+```sh
+npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
+```
+
+`web` 是 profile 名，换成你在用的那个；装完重启它（`npx @deepseek-ai/dsh@alpha web`）。
+
+## 配置
+
+在 WebDAV 服务器上创建存放快照的目录。可在终端用 `openssl rand -hex 32` 生成一次密钥，在两台设备的插件详情页填写同一份「同步加密密钥」。也可以通过本机凭据存储或启动环境设置 `DSH_SETTINGS_SYNC_KEY`。
+
+在两台设备的插件详情页找到「同步配置」，填写以 `/` 结尾的 HTTPS WebDAV 目录地址。插件会使用目录下的 `dsh-settings.bin`，也可以沿用已有的完整文件地址。服务器需要登录时，同时填写用户名和密码，再点击「保存设置」。密码保存在 DSH 凭据存储中，留空会保留已保存的密码。使用启动环境时可继续通过 `DSH_SETTINGS_SYNC_PASSWORD` 提供密码。同步字段 `fields` 可在配置补丁 `cordis.patch.yml` 中按下例设置。
 
 ```yaml
 - id: settings-sync
