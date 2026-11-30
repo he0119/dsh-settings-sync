@@ -75,11 +75,13 @@ jobs:
         if: steps.registry.outputs.exists == 'false'
         run: pnpm install --frozen-lockfile --ignore-scripts
 
+      # 不写 --provenance：可信发布由 pnpm 用这次 OIDC 身份换凭据并签名来源，开关是多余的。
+      # --tag 按版本号给通道（稳定版走 latest，预发布走对应通道）；--no-git-checks 是因为标签构建是 detached HEAD。
       - name: 发布到 npm
         if: steps.registry.outputs.exists == 'false'
         env:
           CHANNEL: ${{ steps.version.outputs.channel }}
-        run: pnpm publish --provenance --access public --no-git-checks --tag "$CHANNEL" --registry=https://registry.npmjs.org/
+        run: pnpm publish --no-git-checks --tag "$CHANNEL"
 
       - name: 创建 GitHub Release
         env:
