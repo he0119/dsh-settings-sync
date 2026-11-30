@@ -4,7 +4,7 @@
 
 ## 首次配置
 
-如果 npm 上还没有 `@he0119/dsh-settings-sync`，先用有权限的 npm 账号通过 `pnpm publish --access public` 发布第一个版本。然后打开该包的 npm 设置，登记 GitHub Actions 可信发布者。仓库所有者填 `he0119`，仓库填 `dsh-settings-sync`，工作流文件名填 `publish.yml`，环境留空，并允许 `npm publish`。构建来源证明要求公开 GitHub 仓库和公开 npm 包。
+如果 npm 上还没有 `@he0119/dsh-settings-sync`，先用有权限的 npm 账号通过 `pnpm publish` 发布第一个版本。然后打开该包的 npm 设置，登记 GitHub Actions 可信发布者。仓库所有者填 `he0119`，仓库填 `dsh-settings-sync`，工作流文件名填 `publish.yml`，环境留空，并允许 `npm publish`（npm 界面上的动作名，与本地用哪个 CLI 无关）。构建来源证明要求公开 GitHub 仓库和公开 npm 包。
 
 ## 发布后续版本
 
