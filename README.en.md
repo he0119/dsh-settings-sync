@@ -6,7 +6,7 @@ encrypted with AES-256-GCM.
 
 ## Install and configure
 
-1. 1. When installing from source, use Node.js 24 on both devices: run `pnpm install` and `pnpm
+1. 1. When installing from source, use Node.js 24.22.3 on both devices: run `pnpm install` and `pnpm
    build` in the plugin directory, then open **Plugins → Add plugin** in DSH and enter the absolute
    path of the plugin directory. Supports DSH `0.2.3-alpha.3`; the host must provide the `settings`
    and `tools` services. 2. Create a directory for the snapshots on the WebDAV server. Generate a
@@ -73,6 +73,6 @@ encryption key.
 
 ## Development
 
-Use Node.js 24 and pnpm. Run `pnpm install` in the repository to install dependencies, and `pnpm
+Use Node.js 24.22.3 and pnpm 12.23.0. Run `pnpm install` in the repository to install dependencies, and `pnpm
 check` to check types, build, tests, and the installation package. The source entry points,
 individual commands, and local verification steps are in [Development](docs/development.md).
