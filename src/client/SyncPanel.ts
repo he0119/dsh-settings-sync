@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, InputHTMLAttributes, MouseEvent } from 'react'
-import { Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './host.ts'
 import type { Translate } from './locales.ts'
 import { prefix, styles } from './styles.ts'
@@ -45,7 +45,7 @@ function SettingRow({ id, label, hint, state, input }: SettingRowProps) {
       ),
       h('div', { className: `${prefix}__note`, id: hintId }, hint),
     ),
-    h('input', { ...input, id, 'aria-describedby': state ? `${stateId} ${hintId}` : hintId }),
+    h(Input, { ...input, id, 'aria-describedby': state ? `${stateId} ${hintId}` : hintId }),
   )
 }
 
@@ -299,8 +299,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           }),
         ),
         h('div', { className: `${prefix}__actions` },
-          h('button', { type: 'submit', 'data-variant': 'primary', disabled: fieldDisabled || !dirty }, t(saving ? 'saving' : 'save')),
-          (dirty || addressStatus?.error) && h('button', { type: 'button', disabled: Boolean(addressBusy || pending), onClick: resetDraft }, t(addressStatus?.error ? 'reloadAddress' : 'discard')),
+          h(Button, { type: 'submit', variant: 'primary', size: 'sm', disabled: fieldDisabled || !dirty }, t(saving ? 'saving' : 'save')),
+          (dirty || addressStatus?.error) && h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: Boolean(addressBusy || pending), onClick: resetDraft }, t(addressStatus?.error ? 'reloadAddress' : 'discard')),
           address && readOnly && h('span', { className: `${prefix}__hint` }, t('readOnly')),
           dirty && !addressStatus?.error && h('span', { className: `${prefix}__hint` }, t('dirtyAddress')),
         ),
@@ -316,8 +316,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       h('p', { className: 'dsh-settings-sync__hint' }, t('introduction')),
       address?.auto && autoStatus && h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus),
       h('div', { className: 'dsh-settings-sync__actions' },
-        h('button', { type: 'button', disabled: !address?.url || dirty || Boolean(addressBusy || pending), onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, 'push') }, t('push')),
-        h('button', { type: 'button', disabled: !address?.url || dirty || Boolean(addressBusy || pending), onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, 'pull') }, t('pull')),
+        h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: !address?.url || dirty || Boolean(addressBusy || pending), onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, 'push') }, t('push')),
+        h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: !address?.url || dirty || Boolean(addressBusy || pending), onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, 'pull') }, t('pull')),
       ),
       pending && h('div', { role: 'status' },
         h('p', null, t(pending)), h('progress', { 'aria-label': t(pending) }),
@@ -326,8 +326,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         h('h4', { tabIndex: -1, ref: previewHeading }, t('preview')),
         h('p', { className: 'dsh-settings-sync__summary', role: 'status' }, preview.summary),
         h('div', { className: 'dsh-settings-sync__actions' },
-          h('button', { type: 'button', onClick: cancel }, t('cancel')),
-          h('button', { type: 'button',
+          h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick: cancel }, t('cancel')),
+          h(Button, { type: 'button', variant: 'outline', size: 'sm',
             onClick: () => void request(preview.direction, preview.confirmation),
           }, t(preview.direction === 'push' ? 'applyPush' : 'applyPull')),
         ),
