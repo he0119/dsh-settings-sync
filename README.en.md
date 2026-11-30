@@ -84,3 +84,7 @@ encryption key.
 Use Node.js 24.22.3 and pnpm 12.23.0. Run `pnpm install` in the repository to install dependencies, and `pnpm
 check` to check types, build, tests, and the installation package. The source entry points,
 individual commands, and local verification steps are in [Development](docs/development.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

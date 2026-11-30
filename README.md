@@ -49,3 +49,7 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 ## 开发
 
 使用 Node.js 24.22.3 和 pnpm 12.23.0。在仓库目录运行 `pnpm install` 安装依赖，运行 `pnpm check` 检查类型、构建、测试和安装包。源码入口、单项命令与本地验证步骤见 [开发说明](docs/development.md)。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。

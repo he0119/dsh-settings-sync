@@ -8,7 +8,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-${{ github.ref }}
+  group: npm-release
+  cancel-in-progress: false
 
 jobs:
   check:
