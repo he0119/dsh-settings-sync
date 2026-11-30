@@ -4,7 +4,7 @@
 
 ## 本地命令
 
-使用 Node.js 24 和 pnpm。先运行 `pnpm install` 安装开发依赖。脚本定义见 [package.json](../package.json)。
+使用 Node.js 24.22.3 和 pnpm 12.23.0。先运行 `pnpm install` 安装开发依赖。脚本定义见 [package.json](../package.json)。
 
 | 命令 | 用途 |
 | --- | --- |
