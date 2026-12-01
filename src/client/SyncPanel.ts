@@ -6,9 +6,11 @@ import type { Translate } from './locales.ts'
 import { prefix, styles } from './styles.ts'
 
 type Direction = 'push' | 'pull'
-type Pending = 'applying' | 'previewing'
-type Preview = { direction: Direction; summary: string; confirmation: string }
-type Feedback = { error: boolean; text: string }
+type Scope = 'settings' | 'credentials'
+type SyncTarget = { scope: Scope; direction: Direction }
+type Pending = SyncTarget & { phase: 'applying' | 'previewing' }
+type Preview = SyncTarget & { summary: string; confirmation: string }
+type Feedback = SyncTarget & { error: boolean; text: string }
 type AddressStatus = { error: boolean; message?: string }
 type DraftFields = { url: string; username: string; auto: boolean }
 type Draft = DraftFields & { revision: number | undefined }
@@ -201,46 +203,58 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     }
   }, [pending, preview, feedback])
 
-  async function request(direction: Direction, confirmation?: string) {
+  async function request(intent: SyncTarget | Preview) {
     if (active.current || addressBusy || dirty || !address?.url) return
+    if ('confirmation' in intent && intent !== preview) return
+    const { scope, direction } = intent
+    const target = { scope, direction }
+    const confirmation = 'confirmation' in intent ? intent.confirmation : undefined
+    const isCredentials = scope === 'credentials'
     const controller = new AbortController()
     active.current = { controller, applying: Boolean(confirmation) }
-    setPending(confirmation ? 'applying' : 'previewing')
+    setPending({ ...target, phase: confirmation ? 'applying' : 'previewing' })
     setFeedback(null)
     setPreview(null)
     try {
       const response = await fetch(endpoint, {
         method: 'POST', credentials: 'same-origin', signal: controller.signal,
         headers: { 'content-type': 'application/json', 'x-dsh-settings-sync': '1' },
-        body: JSON.stringify({ direction, confirmation }),
+        body: JSON.stringify({ ...target, confirmation }),
       })
       const result: unknown = await response.json()
       if (!mounted.current) return
       if (!response.ok) {
-        setFeedback({ error: true, text: isObject(result) && typeof result.error === 'string' ? result.error : t('requestFailed') })
+        // Credential errors use fixed text. Successful responses contain only a summary and counts.
+        setFeedback({ ...target, error: true, text: isCredentials
+          ? t('credentialsRequestFailed')
+          : isObject(result) && typeof result.error === 'string' ? result.error : t('requestFailed') })
       } else {
         if (!isObject(result) || typeof result.summary !== 'string') throw new Error('Invalid sync response')
         const { summary } = result
         if (typeof result.confirmation === 'string' && result.confirmation) {
-          setPreview({ confirmation: result.confirmation, summary, direction })
+          setPreview({ ...target, confirmation: result.confirmation, summary })
         } else if (confirmation) {
           if (!Array.isArray(result.applied) || !Array.isArray(result.changed)) throw new Error('Invalid sync result')
-          setFeedback({ error: result.applied.length < result.changed.length, text: summary })
+          setFeedback({ ...target, error: result.applied.length < result.changed.length, text: summary })
         } else {
-          setFeedback({ error: false, text: summary })
+          setFeedback({ ...target, error: false, text: summary })
         }
       }
     } catch {
-      if (mounted.current) setFeedback({ error: true, text: t(confirmation ? 'outcomeUnknown' : 'requestFailed') })
+      const message = isCredentials
+        ? t(confirmation ? 'credentialsOutcomeUnknown' : 'credentialsRequestFailed')
+        : t(confirmation ? 'outcomeUnknown' : 'requestFailed')
+      if (mounted.current) setFeedback({ ...target, error: true, text: message })
     } finally {
       active.current = null
       if (mounted.current) setPending(null)
     }
   }
 
-  function start(event: MouseEvent<HTMLButtonElement>, direction: Direction) {
+  function start(event: MouseEvent<HTMLButtonElement>, target: SyncTarget) {
+    if (active.current) return
     previewButton.current = event.currentTarget
-    void request(direction)
+    void request(target)
   }
 
   function cancel() {
@@ -256,6 +270,43 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   function secretState(name: string) {
     const info = credentialInfo?.[name]
     return info ? { configured: info.configured, label: t(info.configured ? 'configured' : 'notConfigured') } : undefined
+  }
+
+  function syncActions(scope: Scope) {
+    const isCredentials = scope === 'credentials'
+    const heading = `${prefix}-${scope}-actions`
+    const disabled = !address?.url || dirty || Boolean(addressBusy || pending)
+    const button = { type: 'button', variant: 'outline', size: 'sm' } as const
+    return h('section', { key: scope, className: `${prefix}__group`, 'aria-labelledby': heading },
+      h('h3', { id: heading }, t(isCredentials ? 'credentialsOperations' : 'operations')),
+      h('p', { className: `${prefix}__hint` }, t(isCredentials ? 'credentialsIntroduction' : 'introduction')),
+      !isCredentials && address?.auto && autoStatus && h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus),
+      h('div', { className: `${prefix}__actions` },
+        h(Button, { ...button, disabled,
+          onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, { scope, direction: 'push' }),
+        }, t(isCredentials ? 'credentialsPush' : 'push')),
+        h(Button, { ...button, disabled,
+          onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, { scope, direction: 'pull' }),
+        }, t(isCredentials ? 'credentialsPull' : 'pull')),
+      ),
+      pending?.scope === scope && h('div', { role: 'status' },
+        h('p', null, t(pending.phase)), h('progress', { 'aria-label': t(pending.phase) }),
+      ),
+      preview?.scope === scope && h('div', { className: `${prefix}__preview` },
+        h('h4', { tabIndex: -1, ref: previewHeading }, t('preview')),
+        h('p', { className: `${prefix}__summary`, role: 'status' }, preview.summary),
+        h('div', { className: `${prefix}__actions` },
+          h(Button, { ...button, onClick: cancel }, t('cancel')),
+          h(Button, { ...button, disabled, onClick: () => void request(preview) },
+            t(preview.direction === 'push' ? 'applyPush' : 'applyPull')),
+        ),
+      ),
+      feedback?.scope === scope && h('p', {
+        ref: feedbackElement, tabIndex: -1,
+        className: `${prefix}__summary` + (feedback.error ? ` ${prefix}__error` : ''),
+        role: feedback.error ? 'alert' : 'status',
+      }, feedback.text),
+    )
   }
 
   return h('section', { className: prefix, 'aria-label': t('title') },
@@ -311,32 +362,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         }, addressStatus.error ? addressStatus.message || t('addressError') : t('saved')),
       ),
     ),
-    h('section', { className: `${prefix}__group`, 'aria-labelledby': `${prefix}-actions` },
-      h('h3', { id: `${prefix}-actions` }, t('operations')),
-      h('p', { className: 'dsh-settings-sync__hint' }, t('introduction')),
-      address?.auto && autoStatus && h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus),
-      h('div', { className: 'dsh-settings-sync__actions' },
-        h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: !address?.url || dirty || Boolean(addressBusy || pending), onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, 'push') }, t('push')),
-        h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: !address?.url || dirty || Boolean(addressBusy || pending), onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, 'pull') }, t('pull')),
-      ),
-      pending && h('div', { role: 'status' },
-        h('p', null, t(pending)), h('progress', { 'aria-label': t(pending) }),
-      ),
-      preview && h('div', { className: 'dsh-settings-sync__preview' },
-        h('h4', { tabIndex: -1, ref: previewHeading }, t('preview')),
-        h('p', { className: 'dsh-settings-sync__summary', role: 'status' }, preview.summary),
-        h('div', { className: 'dsh-settings-sync__actions' },
-          h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick: cancel }, t('cancel')),
-          h(Button, { type: 'button', variant: 'outline', size: 'sm',
-            onClick: () => void request(preview.direction, preview.confirmation),
-          }, t(preview.direction === 'push' ? 'applyPush' : 'applyPull')),
-        ),
-      ),
-      feedback && h('p', {
-        ref: feedbackElement, tabIndex: -1,
-        className: 'dsh-settings-sync__summary' + (feedback.error ? ' dsh-settings-sync__error' : ''),
-        role: feedback.error ? 'alert' : 'status',
-      }, feedback.text),
-    ),
+    syncActions('settings'),
+    syncActions('credentials'),
   )
 }

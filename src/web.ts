@@ -62,11 +62,13 @@ export function registerSyncRoute(webServer: { register(route: SyncRoute): () =>
         const input = await readJson(req)
         const direction = input && typeof input === 'object' && 'direction' in input ? input.direction : undefined
         const confirmation = input && typeof input === 'object' && 'confirmation' in input ? input.confirmation : undefined
+        const scope = input && typeof input === 'object' && 'scope' in input ? input.scope : undefined
         if ((direction !== 'push' && direction !== 'pull') ||
+            (scope !== undefined && scope !== 'settings' && scope !== 'credentials') ||
             (confirmation !== undefined && (typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)))) {
           return json(res, 400, { error: '同步请求格式无效。' })
         }
-        const result = await runSync({ direction, confirmation }, cancellation.signal, 'web')
+        const result = await runSync({ direction, confirmation, ...(scope === undefined ? {} : { scope }) }, cancellation.signal, 'web')
         return json(res, 200, result)
       } catch (error) {
         if (!cancellation.signal.aborted) {

@@ -1,13 +1,18 @@
 export const namespace = 'dsh-settings-sync'
 
 const zh = {
-  title: '同步配置', connection: 'WebDAV', operations: '同步操作', introduction: '选择同步方向，检查将改变的字段，再确认写入。',
+  title: '同步配置', connection: 'WebDAV', operations: '普通设置同步', introduction: '选择同步方向，检查将改变的字段，再确认写入。',
+  credentialsOperations: '手动同步凭据',
+  credentialsIntroduction: '凭据文件在上传前加密，只能手动同步。下载时会合并凭据并覆盖本机同名凭据，保留本机的 WebDAV 密码和同步加密密钥。',
+  credentialsPush: '预览上传凭据', credentialsPull: '预览下载凭据',
+  credentialsRequestFailed: '无法同步凭据。请检查 WebDAV 设置和同步加密密钥，再试一次。',
+  credentialsOutcomeUnknown: '未收到凭据写入结果。请重新预览，核对本机和远端的凭据是否仍有差异。',
   push: '预览上传', pull: '预览下载', applyPush: '确认上传', applyPull: '确认下载', cancel: '取消',
   preview: '改动预览', previewing: '正在读取同步差异…', applying: '正在应用改动…',
   requestFailed: '无法完成同步请求。请确认插件已启用，刷新页面后重试。',
   outcomeUnknown: '未收到写入结果。请重新预览，核对哪些字段已经同步。',
   address: 'WebDAV 地址', addressHint: '填写 HTTPS 目录地址，目录以 / 结尾。也可以填写已有同步文件的完整地址。',
-  auto: '自动同步', autoHint: '每分钟检查一次。两边有冲突时请手动确认。',
+  auto: '自动同步设置', autoHint: '每分钟检查一次普通设置。两边有冲突时请手动确认。',
   username: '用户名', usernameHint: '服务器需要登录时填写。', password: 'WebDAV 登录密码',
   syncKey: '同步加密密钥', syncKeyHint: '填写 64 位十六进制密钥。参与同步的设备需要使用同一份密钥。留空保留原值。',
   invalidKey: '请输入 64 位十六进制密钥。', keyWriteFailed: '凭据服务未保存同步加密密钥。', sameRef: '请为登录密码和同步密钥使用不同的凭据名称。',
@@ -21,13 +26,18 @@ const zh = {
 }
 
 const en = {
-  title: 'Sync settings', connection: 'WebDAV', operations: 'Sync actions', introduction: 'Choose a direction and review the fields before confirming the write.',
+  title: 'Sync settings', connection: 'WebDAV', operations: 'Settings sync', introduction: 'Choose a direction and review the fields before confirming the write.',
+  credentialsOperations: 'Manual credential sync',
+  credentialsIntroduction: 'The credentials file is encrypted before upload and can only be synced manually. Downloading merges credentials and overwrites entries with the same name, while keeping this device’s WebDAV password and sync encryption key.',
+  credentialsPush: 'Preview credential upload', credentialsPull: 'Preview credential download',
+  credentialsRequestFailed: 'Credential sync failed. Check your WebDAV settings and sync encryption key, then try again.',
+  credentialsOutcomeUnknown: 'The credential write result was not received. Preview again to check whether local and remote credentials still differ.',
   push: 'Preview upload', pull: 'Preview download', applyPush: 'Confirm upload', applyPull: 'Confirm download', cancel: 'Cancel',
   preview: 'Changes to review', previewing: 'Reading changes…', applying: 'Applying changes…',
   requestFailed: 'The sync request failed. Check that the plugin is enabled, then refresh and try again.',
   outcomeUnknown: 'The write result was not received. Preview again to check which fields were synced.',
   address: 'WebDAV URL', addressHint: 'Use an HTTPS directory URL ending in /, or the full URL of an existing sync file.',
-  auto: 'Automatic sync', autoHint: 'Checks once a minute. Review conflicting changes manually.',
+  auto: 'Automatic settings sync', autoHint: 'Checks settings once a minute. Review conflicting changes manually.',
   username: 'Username', usernameHint: 'Enter a username if the server requires sign-in.', password: 'WebDAV password',
   syncKey: 'Sync encryption key', syncKeyHint: 'Enter a 64-character hexadecimal key. Use the same key on each device. Leave blank to keep it.',
   invalidKey: 'Enter a 64-character hexadecimal key.', keyWriteFailed: 'The credential service did not save the encryption key.', sameRef: 'Use separate credential references for the password and encryption key.',

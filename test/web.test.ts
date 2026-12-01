@@ -9,16 +9,23 @@ import { registerSyncRoute } from '../src/web.ts'
 
 test('web preview requires an authenticated route and only a fresh web confirmation can write', async t => {
   const key = Buffer.alloc(32, 7)
+  let credentialPreviews = 0
   let writes = 0
   const sync = createSync({
     describe: () => [{ ns: 'example', value: { enabled: true }, revision: 1 }],
     mutate: async () => assert.fail('push should not mutate local settings'),
   })
-  const run = (input: ManualSyncInput, signal: AbortSignal | undefined, channel: SyncChannel) => sync({
-    ...input, signal, channel, key,
-    url: 'https://example.test/snapshot.bin', fields: ['example:enabled'],
-    transport: { read: async () => null, write: async () => { writes += 1 } },
-  })
+  const run = async (input: ManualSyncInput, signal: AbortSignal | undefined, channel: SyncChannel) => {
+    if (input.scope === 'credentials') {
+      credentialPreviews++
+      return { summary: 'credentials preview', changed: [], applied: [] }
+    }
+    return sync({
+      ...input, signal, channel, key,
+      url: 'https://example.test/snapshot.bin', fields: ['example:enabled'],
+      transport: { read: async () => null, write: async () => { writes += 1 } },
+    })
+  }
   const registry: { route?: SyncRoute } = {}
   const release = registerSyncRoute({ register(value) { registry.route = value; return () => { delete registry.route } } }, run)
   const { route } = registry
@@ -41,6 +48,9 @@ test('web preview requires an authenticated route and only a fresh web confirmat
   assert.equal((await post({ direction: 'push' }, { 'sec-fetch-site': 'cross-site' })).status, 403)
   assert.equal((await post({ direction: 'push' }, { 'x-dsh-settings-sync': '0' })).status, 403)
   assert.equal((await post({ direction: 'push', confirmation: 'invalid' })).status, 400)
+  assert.equal((await post({ direction: 'push', scope: 'invalid' })).status, 400)
+  assert.equal((await post({ direction: 'push', scope: 'credentials' })).status, 200)
+  assert.equal(credentialPreviews, 1)
   assert.equal((await post({ direction: 'push', padding: 'x'.repeat(1024) })).status, 400)
   assert.equal((await post({ direction: 'push' }, { 'content-type': 'text/plain' })).status, 415)
   const toolPreview = await run({ direction: 'push' }, undefined, 'tool')

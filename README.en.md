@@ -64,6 +64,13 @@ encryption key.
 
 ## What gets synced
 
+Use the Credentials sync section on the plugin page to manually upload or download entries from
+the local DSH `.credentials.yaml` file. The preview reports counts. Uploads and downloads keep
+entries unique to the destination and update matching entries only after confirmation. WebDAV
+stores a separate encrypted file by appending `.credentials.bin` to the settings snapshot name.
+The local WebDAV password and encryption key used for sync stay on the device. Automatic sync
+covers regular settings. The chat tool can select the credentials file with `scope: credentials`.
+
 - - A field is written as `plugin entry ID:field name`, with dots separating nested fields. The
   entry ID can be found in the DSH Cordis configuration or the plugin information. Both devices must
   enable the corresponding plugin. Live values that the DSH settings interface provides can be
