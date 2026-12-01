@@ -64,8 +64,11 @@ encryption key.
 
 ## What gets synced
 
-In the Credentials sync section, choose upload or download, then select entries from the source
-list. The list displays names and starts with no entries selected. The preview reports how many
+In Sync scope, expand plugins and setting groups, select fields, and click Save settings. Manual
+and automatic sync use the saved selection. You can also set `sync.fields` in the configuration patch.
+
+In the Credentials sync section, choose upload or download, then expand the source groups and select
+entries for this operation. The list displays names and starts with no entries selected. The preview reports how many
 entries will be added or overwritten. Confirmation writes the selected entries. WebDAV stores a
 separate encrypted file by appending `.credentials.bin` to the settings snapshot name. The local
 WebDAV password and encryption key stay on the device. Automatic sync covers regular settings.

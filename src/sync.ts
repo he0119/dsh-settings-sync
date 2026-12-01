@@ -1,7 +1,7 @@
 import { SyncError } from './error.ts'
 import { createHmac, randomBytes } from 'node:crypto'
-import { decodeSnapshot, encodeSnapshot, scalar, validateFields } from './snapshot.ts'
-import type { fieldSelector, SnapshotKey, SnapshotValue } from './snapshot.ts'
+import { decodeSnapshot, encodeSnapshot, fieldSelector, scalar, validateFields } from './snapshot.ts'
+import type { SnapshotKey, SnapshotValue } from './snapshot.ts'
 import { requireFileVersion } from './webdav.ts'
 import type { RemoteSnapshot, SnapshotTransport } from './webdav.ts'
 
@@ -79,6 +79,27 @@ function currentFields(settings: SettingsAccess, fields: readonly Field[]): Curr
     }
     return { ...field, value, revision: form.revision }
   })
+}
+
+export function listSettingEntries(settings: SettingsAccess): string[] {
+  const entries = new Set<string>()
+  for (const form of settings.describe({ redactSecrets: true })) {
+    if (form.ns === 'settings-sync') continue
+    function visit(value: unknown, path: string[]) {
+      if (path.length > 8 || form.secrets?.some(secret => secret.path.every((part, i) => path[i] === part))) return
+      if (path.length && scalar(value)) {
+        const selector = `${form.ns}:${path.join('.')}`
+        try {
+          const parsed = fieldSelector(selector)
+          if (parsed.namespace === form.ns && parsed.path.length === path.length) entries.add(selector)
+        } catch { /* The key cannot be represented as a sync selector. */ }
+      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+        for (const [key, child] of Object.entries(value)) visit(child, [...path, key])
+      }
+    }
+    visit(form.value, [])
+  }
+  return [...entries].sort()
 }
 
 async function applyFields(settings: SettingsAccess, changed: readonly CurrentField[], saved: SnapshotEntries,

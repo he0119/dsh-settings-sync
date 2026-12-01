@@ -42,7 +42,8 @@ export type RunWebSync = (input: ManualSyncInput, signal: AbortSignal, channel: 
 type ListCredentials = (direction: ManualSyncInput['direction'], signal: AbortSignal) => Promise<{ entries: string[] }>
 
 export function registerSyncRoute(webServer: { register(route: SyncRoute): () => void },
-  runSync: RunWebSync, autoStatus?: () => string, listCredentials?: ListCredentials) {
+  runSync: RunWebSync, autoStatus?: () => string, listCredentials?: ListCredentials,
+  listSettings?: () => { entries: string[] }) {
   return webServer.register({
     kind: 'exact', path: PATH, auth: 'required',
     async handler(req, res) {
@@ -71,7 +72,8 @@ export function registerSyncRoute(webServer: { register(route: SyncRoute): () =>
         if ((direction !== 'push' && direction !== 'pull') ||
             (scope !== undefined && scope !== 'settings' && scope !== 'credentials') ||
             (action !== undefined && action !== 'list') ||
-            (action === 'list' && (scope !== 'credentials' || confirmation !== undefined || selection !== undefined || !listCredentials)) ||
+            (action === 'list' && (confirmation !== undefined || selection !== undefined ||
+              (scope === 'credentials' ? !listCredentials : scope !== 'settings' || !listSettings || direction !== 'push'))) ||
             (action === undefined && scope === 'credentials' && (!Array.isArray(selection) || selection.length < 1 ||
               selection.length > MAX_CREDENTIAL_SELECTION || !selection.every((item: unknown) => typeof item === 'string'))) ||
             (scope !== 'credentials' && selection !== undefined) ||
@@ -79,6 +81,7 @@ export function registerSyncRoute(webServer: { register(route: SyncRoute): () =>
             (confirmation !== undefined && (typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)))) {
           return json(res, 400, { error: '同步请求格式无效。' })
         }
+        if (action === 'list' && scope === 'settings' && listSettings) return json(res, 200, listSettings())
         if (action === 'list' && listCredentials) {
           return json(res, 200, await listCredentials(direction, cancellation.signal))
         }

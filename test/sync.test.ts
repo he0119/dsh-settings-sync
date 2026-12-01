@@ -5,11 +5,27 @@ import { decodeSnapshot, encodeSnapshot, validateFields } from '../src/snapshot.
 import type { SnapshotValue } from '../src/snapshot.ts'
 import type { SettingsAccess } from '../src/sync.ts'
 import type { SnapshotTransport } from '../src/webdav.ts'
-import { createSync } from '../src/sync.ts'
+import { createSync, listSettingEntries } from '../src/sync.ts'
 import { snapshotUrl, webdav } from '../src/webdav.ts'
 
 const key = Buffer.alloc(32, 1)
 const field = 'agent-loop:maxParallelToolCalls'
+
+test('settings picker lists only representable, nonsecret leaves and no values', () => {
+  const entries = listSettingEntries({
+    describe(options) {
+      assert.deepEqual(options, { redactSecrets: true })
+      return [
+        { ns: 'settings-sync', revision: 1, value: { auto: true } },
+        { ns: 'example', revision: 2, value: { options: { count: 3, label: 'sample text' },
+          token: 'fake', nested: { password: 'fake' }, paths: ['fake'], 'invalid.key': true },
+        secrets: [{ path: ['token'] }, { path: ['nested'] }] },
+      ]
+    },
+    mutate: async () => assert.fail('listing must not write'),
+  })
+  assert.deepEqual(entries, ['example:options.count', 'example:options.label'])
+})
 
 test('accepts both a WebDAV directory and an existing sync file', () => {
   assert.equal(snapshotUrl('https://dav.example.test/config/').href, 'https://dav.example.test/config/dsh-settings.bin')

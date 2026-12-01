@@ -10,7 +10,7 @@ import { SyncError } from './error.ts'
 import { createCredentialSync, listCredentialEntries } from './credential-sync.ts'
 import { registerSyncRoute } from './web.ts'
 import { encryptionKey } from './snapshot.ts'
-import { createSync } from './sync.ts'
+import { createSync, listSettingEntries } from './sync.ts'
 import type { ManualSyncInput, ManualSyncResult, SyncChannel, SyncInput } from './sync.ts'
 import { snapshotUrl, webdav } from './webdav.ts'
 
@@ -24,7 +24,7 @@ export const Config = Schema.object({
     passwordRef: Schema.string().default('').description('WebDAV password credential reference').volatile(),
     passwordEnv: Schema.string().default('').description('Legacy WebDAV password credential reference').volatile(),
     keyEnv: Schema.string().default('DSH_SETTINGS_SYNC_KEY').volatile(),
-    fields: Schema.array(Schema.string()).default([]).description('Settings to sync, in entryId:field form'),
+    fields: Schema.array(Schema.string()).default([]).description('Settings to sync, in entryId:field form').volatile(),
   }).default({}),
 })
 
@@ -47,8 +47,10 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     const url = snapshotUrl(configuredUrl.get())
     const username = configuredUsername.get()
     const destination = configuredUrl.get()
+    const selectedFields = [...fields.get()]
     const checkActive = direction === 'auto' ? () => {
       if (!config.sync.auto.get() || configuredUrl.get() !== destination || configuredUsername.get() !== username ||
+          JSON.stringify(fields.get()) !== JSON.stringify(selectedFields) ||
           (passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD') !== ref) {
         throw new SyncError('同步设置已更改，本轮自动同步已停止。')
       }
@@ -102,7 +104,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     if (listOnly) throw new SyncError('此操作需要选择凭据同步。')
     return sync({
       direction, confirmation, url: url.href, username,
-      transport: webdav(url, { username, password, signal }), key, fields, signal, channel, checkActive,
+      transport: webdav(url, { username, password, signal }), key, fields: selectedFields, signal, channel, checkActive,
     })
   }
 
@@ -144,7 +146,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     webCtx.effect(() => registerSyncRoute(webCtx.webServer, runSync, () => {
       if (!config.sync.auto.get()) return '自动同步已关闭。'
       return autoStatus?.target === autoTarget() ? autoStatus.summary : '等待第一次自动检查。'
-    }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true)), 'settings sync web route')
+    }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true),
+    () => ({ entries: listSettingEntries(ctx.settings) })), 'settings sync web route')
   })
   ctx.effect(() => {
     const timer = setInterval(async () => {

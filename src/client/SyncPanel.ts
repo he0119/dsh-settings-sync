@@ -1,8 +1,10 @@
-import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createElement as h, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, InputHTMLAttributes, MouseEvent } from 'react'
-import { Button, Checkbox, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './host.ts'
 import type { Translate } from './locales.ts'
+import { SelectionTree } from './SelectionTree.ts'
+import type { TreeEntry } from './SelectionTree.ts'
 import { prefix, styles } from './styles.ts'
 
 type Direction = 'push' | 'pull'
@@ -16,8 +18,9 @@ type Preview = PreviewRequest & { summary: string; confirmation: string }
 type CredentialPicker = CredentialTarget & { entries: string[]; selection: string[] }
 type Feedback = SyncTarget & { error: boolean; text: string }
 type AddressStatus = { error: boolean; message?: string }
-type DraftFields = { url: string; username: string; auto: boolean }
+type DraftFields = { url: string; username: string; auto: boolean; fields: string[] }
 type Draft = DraftFields & { revision: number | undefined }
+type SettingsList = { status: 'loading' | 'error' } | { status: 'ready'; entries: string[] }
 
 interface SettingRowProps {
   id: string
@@ -35,10 +38,32 @@ interface SyncPanelProps {
 }
 
 const endpoint = '/api/dsh-settings-sync/run'
-const maxCredentialSelection = 128
+const maxSelection = 128
+const emptyFields: string[] = []
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
+}
+
+function settingsTreeEntries(entries: readonly string[], selection: readonly string[], unavailable: string): TreeEntry[] {
+  const available = new Set(entries)
+  return [
+    ...entries.map(id => {
+      const separator = id.indexOf(':')
+      return { id, path: [id.slice(0, separator), ...id.slice(separator + 1).split('.')] }
+    }),
+    ...[...new Set(selection)].filter(id => !available.has(id)).map(id => ({ id, path: [unavailable, id] })),
+  ]
+}
+
+function credentialsTreeEntries(entries: readonly string[], t: Translate): TreeEntry[] {
+  return entries.map(id => {
+    if (id.startsWith('ref:')) return { id, path: [t('credentialRefs'), id.slice('ref:'.length)] }
+    const key = id.slice('record:'.length)
+    const separator = key.indexOf('/')
+    const scope = separator === -1 ? t('credentialUnscoped') : key.slice(0, separator)
+    return { id, path: [t('credentialRecords'), scope, separator === -1 ? key : key.slice(separator + 1)] }
+  })
 }
 
 function SettingRow({ id, label, hint, state, input }: SettingRowProps) {
@@ -63,6 +88,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [snapshot, setSnapshot] = useState(() => configForm?.getSnapshot())
   const [draft, setDraft] = useState<Draft | null>(null)
+  const [settingsList, setSettingsList] = useState<SettingsList>({ status: 'loading' })
+  const [settingsListAttempt, setSettingsListAttempt] = useState(0)
   const [password, setPassword] = useState('')
   const [syncKey, setSyncKey] = useState('')
   const [addressStatus, setAddressStatus] = useState<AddressStatus | null>(null)
@@ -77,7 +104,14 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const username = draft?.username ?? address?.username ?? ''
   const accountChanged = url.trim() !== (address?.url ?? '') || username.trim() !== (address?.username ?? '')
   const auto = draft?.auto ?? address?.auto ?? false
-  const dirty = accountChanged || auto !== (address?.auto ?? false) || password !== '' || syncKey !== ''
+  const savedFields = address?.fields ?? emptyFields
+  const fields = draft?.fields ?? savedFields
+  const savedFieldSet = new Set(savedFields)
+  const fieldsChanged = fields.length !== savedFields.length || fields.some(id => !savedFieldSet.has(id))
+  const dirty = accountChanged || auto !== (address?.auto ?? false) || fieldsChanged || password !== '' || syncKey !== ''
+  const settingNodes = useMemo(() => settingsList.status === 'ready'
+    ? settingsTreeEntries(settingsList.entries, fields, t('settingsUnavailableGroup')) : [], [settingsList, fields, t])
+  const credentialNodes = useMemo(() => credentialsTreeEntries(picker?.entries ?? [], t), [picker?.entries, t])
   const [autoStatus, setAutoStatus] = useState('')
   const addressBusy = saving ? 'saving' : snapshot?.status === 'loading' ? 'loadingAddress' : null
   const active = useRef<{ controller: AbortController; scope: Scope; applying: boolean } | null>(null)
@@ -99,6 +133,29 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     setSnapshot(configForm.getSnapshot())
     return configForm.subscribe(() => setSnapshot(configForm.getSnapshot()))
   }, [configForm])
+  useEffect(() => {
+    const controller = new AbortController()
+    setSettingsList({ status: 'loading' })
+    async function load() {
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST', credentials: 'same-origin', signal: controller.signal,
+          headers: { 'content-type': 'application/json', 'x-dsh-settings-sync': '1' },
+          body: JSON.stringify({ scope: 'settings', action: 'list', direction: 'push' }),
+        })
+        const result: unknown = await response.json()
+        const entries = isObject(result) ? result.entries : undefined
+        if (!response.ok || !Array.isArray(entries) || !entries.every(entry =>
+          typeof entry === 'string' && /^[^:]+:[^:]+$/.test(entry),
+        )) throw new Error('Invalid settings list')
+        if (!controller.signal.aborted) setSettingsList({ status: 'ready', entries: [...new Set<string>(entries)] })
+      } catch {
+        if (!controller.signal.aborted) setSettingsList({ status: 'error' })
+      }
+    }
+    void load()
+    return () => controller.abort()
+  }, [configForm, settingsListAttempt])
   useEffect(() => {
     if (active.current?.scope === 'credentials' && !active.current.applying) active.current.controller.abort()
     setPicker(null)
@@ -135,7 +192,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
 
   function edit<Field extends keyof DraftFields>(field: Field, value: DraftFields[Field]) {
     setDraft(current => ({
-      url, username, auto, revision: current?.revision ?? snapshot?.revision, [field]: value,
+      url, username, auto, fields, revision: current ? current.revision : snapshot?.revision, [field]: value,
     }))
     setAddressStatus(null)
     setPreview(null)
@@ -160,8 +217,10 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     setPicker(null)
     setFeedback(null)
     try {
-      const parsed = new URL(url.trim())
-      if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      const rawUrl = url.trim()
+      const parsed = rawUrl ? new URL(rawUrl) : undefined
+      if (parsed ? parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash
+        : Boolean(address.url || (auto && !address.auto))) {
         throw new Error(t('addressHint'))
       }
       const user = username.trim()
@@ -170,10 +229,11 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       const key = syncKey.trim()
       if (syncKey && !/^[a-fA-F0-9]{64}$/.test(key)) throw new Error(t('invalidKey'))
       if ((syncKey || password) && keyRef === ref) throw new Error(t('sameRef'))
-      const expected = draft?.revision ?? snapshot.revision
+      const expected = draft ? draft.revision : snapshot.revision
       if (configForm.getSnapshot().revision !== expected) throw new Error(t('settingsConflict'))
       const ops: ConfigChange[] = []
-      if (parsed.href !== (address.url ?? '')) ops.push({ op: 'set', path: ['sync', 'url'], value: parsed.href })
+      if (parsed && parsed.href !== (address.url ?? '')) ops.push({ op: 'set', path: ['sync', 'url'], value: parsed.href })
+      if (fieldsChanged) ops.push({ op: 'set', path: ['sync', 'fields'], value: [...new Set(fields)].sort() })
       const autoChanged = auto !== (address.auto ?? false)
       const enableAfterCredentials = autoChanged && auto && Boolean(password || syncKey)
       const autoOp: ConfigChange = { op: 'set', path: ['sync', 'auto'], value: auto }
@@ -197,7 +257,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       }
       if (enableAfterCredentials) {
         const latest = configForm.getSnapshot()
-        if (latest.value?.sync?.url !== parsed.href || (latest.value?.sync?.username ?? '') !== user ||
+        if (latest.value?.sync?.url !== parsed?.href || (latest.value?.sync?.username ?? '') !== user ||
             !await configForm.mutate([autoOp], latest.revision)) throw new Error(t('settingsConflict'))
       }
       if (!mounted.current) return
@@ -225,10 +285,10 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     const target = { scope, direction }
     const confirmation = 'confirmation' in intent ? intent.confirmation : undefined
     const isCredentials = scope === 'credentials'
-    if (isCredentials && configForm?.getSnapshot().revision !== snapshot?.revision) return
-   const listing = 'action' in intent
-   const selection = 'selection' in intent ? intent.selection : undefined
-    if (selection && (selection.length === 0 || selection.length > maxCredentialSelection)) return
+    if (configForm?.getSnapshot().revision !== snapshot?.revision || (!isCredentials && !savedFields.length)) return
+    const listing = 'action' in intent
+    const selection = 'selection' in intent ? intent.selection : undefined
+    if (selection && (selection.length === 0 || selection.length > maxSelection)) return
     const controller = new AbortController()
     active.current = { controller, scope, applying: Boolean(confirmation) }
     setPending({ ...target, phase: listing ? 'listingCredentials' : confirmation ? 'applying' : 'previewing' })
@@ -287,16 +347,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     else void request({ scope, direction })
   }
 
-  function selectCredential(entry: string, checked: boolean) {
-   setPicker(current => {
-      if (!current?.entries.includes(entry)) return current
-      const { selection } = current
-      if (!checked) return { ...current, selection: selection.filter(value => value !== entry) }
-      if (selection.length >= maxCredentialSelection || selection.includes(entry)) return current
-      return { ...current, selection: [...selection, entry] }
-    })
-  }
-
   function cancel() {
     setPreview(null)
     setPicker(null)
@@ -316,11 +366,12 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   function syncActions(scope: Scope) {
     const isCredentials = scope === 'credentials'
     const heading = `${prefix}-${scope}-actions`
-    const disabled = !address?.url || dirty || Boolean(addressBusy || pending)
+    const disabled = !address?.url || dirty || Boolean(addressBusy || pending) || (!isCredentials && !savedFields.length)
     const button = { type: 'button', variant: 'outline', size: 'sm' } as const
     return h('section', { key: scope, className: `${prefix}__group`, 'aria-labelledby': heading },
       h('h3', { id: heading }, t(isCredentials ? 'credentialsOperations' : 'operations')),
       h('p', { className: `${prefix}__hint` }, t(isCredentials ? 'credentialsIntroduction' : 'introduction')),
+      !isCredentials && !savedFields.length && h('p', { className: `${prefix}__hint` }, t('settingsNoneSelected')),
       !isCredentials && address?.auto && autoStatus && h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus),
       h('div', { className: `${prefix}__actions` },
         h(Button, { ...button, disabled,
@@ -337,15 +388,9 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         h('h4', { id: `${prefix}-credential-picker`, tabIndex: -1, ref: pickerHeading },
           t(picker.direction === 'push' ? 'credentialsPush' : 'credentialsPull')),
         h('p', { className: `${prefix}__hint` }, t('credentialsSelectionHint')),
-        h('div', { className: `${prefix}__credential-entries`, role: 'group', 'aria-labelledby': `${prefix}-credential-picker` },
-          picker.entries.map(entry => {
-            const checked = picker.selection.includes(entry)
-            return h(Checkbox, { key: entry, checked, label: entry,
-              disabled: disabled || (!checked && picker.selection.length >= maxCredentialSelection),
-              onChange: next => selectCredential(entry, next),
-            })
-          }),
-        ),
+        h(SelectionTree, { t, entries: credentialNodes, selection: picker.selection, limit: maxSelection, disabled,
+          labelledBy: `${prefix}-credential-picker`, onChange: selection => setPicker({ ...picker, selection }),
+        }),
         h('div', { className: `${prefix}__actions` },
           h(Button, { ...button, onClick: cancel }, t('cancel')),
           h(Button, { ...button, disabled: disabled || !picker.selection.length,
@@ -376,7 +421,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       h('h3', { id: `${prefix}-connection` }, t('connection')),
       h('form', { className: `${prefix}__form`, onSubmit: saveAddress },
         h(SettingRow, { id: `${prefix}-address`, label: t('address'), hint: t('addressHint'), input: {
-          type: 'url', required: true, value: url, autoComplete: 'off', spellCheck: false, disabled: fieldDisabled,
+          type: 'url', required: Boolean(address?.url || (auto && !address?.auto)), value: url,
+          autoComplete: 'off', spellCheck: false, disabled: fieldDisabled,
           placeholder: 'https://dav.example.com/dsh/', onChange: event => edit('url', event.currentTarget.value),
         } }),
         h(SettingRow, { id: `${prefix}-username`, label: t('username'), hint: t('usernameHint'), input: {
@@ -407,8 +453,24 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           h(Switch, {
             className: `${prefix}__switch`, checked: auto, disabled: fieldDisabled,
             label: t('auto'), describedBy: `${prefix}-auto-hint`,
-            onChange: checked => edit('auto', checked),
+           onChange: checked => edit('auto', checked),
           }),
+        ),
+        h('section', { className: `${prefix}__preview`, 'aria-labelledby': `${prefix}-settings-fields` },
+          h('h4', { id: `${prefix}-settings-fields` }, t('settingsSelection')),
+          h('p', { className: `${prefix}__hint` }, t('settingsSelectionHint')),
+          settingsList.status === 'loading' && h('p', { role: 'status' }, t('settingsListLoading')),
+          settingsList.status === 'error' && h('div', { className: `${prefix}__actions` },
+            h('p', { role: 'alert' }, t('settingsListFailed')),
+            h(Button, { type: 'button', size: 'sm', variant: 'outline',
+              onClick: () => setSettingsListAttempt(attempt => attempt + 1),
+            }, t('retry')),
+          ),
+          settingsList.status === 'ready' && (settingNodes.length
+            ? h(SelectionTree, { t, entries: settingNodes, selection: fields, limit: maxSelection,
+              disabled: fieldDisabled, labelledBy: `${prefix}-settings-fields`, onChange: next => edit('fields', next),
+            })
+            : h('p', { role: 'status' }, t('settingsListEmpty'))),
         ),
         h('div', { className: `${prefix}__actions` },
           h(Button, { type: 'submit', variant: 'primary', size: 'sm', disabled: fieldDisabled || !dirty }, t(saving ? 'saving' : 'save')),
