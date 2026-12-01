@@ -26,6 +26,7 @@ export const Config = Schema.object({
     passwordEnv: Schema.string().default('').description('Legacy WebDAV password credential reference').volatile(),
     keyEnv: Schema.string().default('DSH_SETTINGS_SYNC_KEY').volatile(),
     fields: Schema.array(Schema.string()).default([]).description('Settings to sync, in entryId:field form').volatile(),
+    groupRules: Schema.array(Schema.string()).default([]).description('Groups to sync, including future fields, and exceptions').volatile(),
   }).default({}),
 })
 
@@ -43,19 +44,24 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   function runSync(input: ManualSyncInput, callerSignal: AbortSignal, channel: 'web', listOnly: true): Promise<{ entries: string[] }>
   async function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false) {
     const { direction, confirmation } = input
-    const { url: configuredUrl, username: configuredUsername, passwordRef, passwordEnv, keyEnv, fields } = config.sync
+    const { url: configuredUrl, username: configuredUsername, passwordRef, passwordEnv, keyEnv, fields, groupRules } = config.sync
     const ref = passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
     const url = snapshotUrl(configuredUrl.get())
     const username = configuredUsername.get()
     const destination = configuredUrl.get()
     const selectedFields = [...fields.get()]
-    const checkActive = direction === 'auto' ? () => {
-      if (!config.sync.auto.get() || configuredUrl.get() !== destination || configuredUsername.get() !== username ||
-          JSON.stringify(fields.get()) !== JSON.stringify(selectedFields) ||
-          (passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD') !== ref) {
+    const selectedGroups = [...groupRules.get()]
+    const selection = JSON.stringify([selectedFields, selectedGroups])
+    const checkActive = () => {
+      if (JSON.stringify([fields.get(), groupRules.get()]) !== selection) {
+        throw new SyncError('同步范围已变化。请重新预览。')
+      }
+      if (direction === 'auto' && (!config.sync.auto.get() || configuredUrl.get() !== destination ||
+          configuredUsername.get() !== username ||
+          (passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD') !== ref)) {
         throw new SyncError('同步设置已更改，本轮自动同步已停止。')
       }
-    } : undefined
+    }
     if (username && /[:\x00-\x1f\x7f]/.test(username)) throw new SyncError('WebDAV 用户名不能含冒号或控制字符。')
     const signal = AbortSignal.any([callerSignal, unload.signal, AbortSignal.timeout(30_000)])
     const credentials = async () => {
@@ -105,7 +111,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     if (listOnly) throw new SyncError('此操作需要选择凭据同步。')
     return sync({
       direction, confirmation, url: url.href, username,
-      transport: webdav(url, { username, password, signal }), key, fields: selectedFields, signal, channel, checkActive,
+      transport: webdav(url, { username, password, signal }), key, fields: selectedFields, groupRules: selectedGroups,
+      signal, channel, checkActive,
     })
   }
 

@@ -1,6 +1,8 @@
-import { createElement as h, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, Fragment, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { groupId, selectionState, updateSelection } from '../settings-selection.ts'
+import type { SettingsSelection } from '../settings-selection.ts'
 import type { Translate } from './locales.ts'
 import { prefix } from './styles.ts'
 
@@ -11,40 +13,59 @@ export interface TreeEntry {
 
 interface Group {
   label: string
+  ruleId?: string
   children: Map<string, Node>
   ids: string[]
 }
 
 type Node = Group | { label: string; id: string }
 
-function makeGroups(entries: readonly TreeEntry[]) {
+function makeGroups(entries: readonly TreeEntry[], withRules: boolean) {
   const root = new Map<string, Node>()
+  const groupIds = new Set<string>()
   for (const { id, path } of entries) {
     let children = root
-    for (const label of path.slice(0, -1)) {
+    for (let depth = 0; depth < path.length - 1; depth++) {
+      const label = path[depth]
       const key = `group:${label}`
       let group = children.get(key) as Group | undefined
       if (!group) {
-        group = { label, children: new Map(), ids: [] }
+        const ruleId = withRules ? groupId(path.slice(0, depth + 1)) : undefined
+        group = { label, ruleId, children: new Map(), ids: [] }
         children.set(key, group)
+        if (ruleId !== undefined) groupIds.add(ruleId)
       }
       group.ids.push(id)
       children = group.children
     }
     children.set(`entry:${id}`, { label: path.at(-1) ?? id, id })
   }
-  return root
+  return { root, groupIds }
 }
 
-interface TreeProps {
+interface TreeBaseProps {
   t: Translate
   entries: readonly TreeEntry[]
-  selection: readonly string[]
-  limit?: number
   disabled: boolean
   labelledBy: string
+}
+
+interface SettingsTreeProps extends TreeBaseProps {
+  kind: 'settings'
+  catalogReady: boolean
+  selection: SettingsSelection
+  savedSelection: SettingsSelection
+  onChange: (selection: SettingsSelection) => void
+}
+
+interface CredentialTreeProps extends TreeBaseProps {
+  kind: 'credentials'
+  selection: readonly string[]
+  limit: number
   onChange: (selection: string[]) => void
 }
+
+type TreeProps = SettingsTreeProps | CredentialTreeProps
 
 interface GroupRowProps {
   t: Translate
@@ -54,49 +75,112 @@ interface GroupRowProps {
   total: number
   selected: number
   remaining: number
+  includesNew?: boolean
   disabled: boolean
   onChange: (checked: boolean) => void
   children: ReactNode
 }
 
-function GroupRow({ t, label, open, toggle, total, selected, remaining, disabled, onChange, children }: GroupRowProps) {
+function GroupRow({ t, label, open, toggle, total, selected, remaining, includesNew, disabled, onChange, children }: GroupRowProps) {
   const checkbox = useRef<HTMLSpanElement>(null)
-  const groupId = useId()
-  const mixed = selected > 0 && selected < total
-  const clearGroup = selected === total || (selected > 0 && remaining === 0)
-  const groupAction = clearGroup ? 'treeClearGroup' : remaining < total - selected ? 'treeSelectGroupLimited' : 'treeSelectGroup'
+  const branchId = useId()
+  const noteId = `${branchId}-note`
+  // Selecting every field individually leaves the group mixed until its default includes new fields.
+  const checked = (includesNew ?? true) && selected === total
+  const mixed = !checked && (selected > 0 || includesNew === true)
+  const clearGroup = checked || (includesNew === undefined && selected > 0 && remaining === 0)
+  let groupAction: 'treeClearGroup' | 'settingsFillGroup' | 'settingsSelectGroup' | 'treeSelectGroupLimited' | 'treeSelectGroup'
+  if (clearGroup) groupAction = 'treeClearGroup'
+  else if (includesNew) groupAction = 'settingsFillGroup'
+  else if (includesNew === false) groupAction = 'settingsSelectGroup'
+  else groupAction = remaining < total - selected ? 'treeSelectGroupLimited' : 'treeSelectGroup'
+  const count = mixed ? t('treeGroupSelected').replace('{count}', String(selected)).replace('{total}', String(total)) : ''
+  const rule = includesNew ? t('settingsGroupIncludesNew')
+    : includesNew === false && selected === total ? t('settingsSelectGroup') : ''
+  const note = [count, rule].filter(Boolean).join(' · ')
   const disclosureLabel = t(open ? 'treeCollapse' : 'treeExpand').replace('{group}', () => label)
-  // The official checkbox uses a native input and does not expose its mixed-state property.
+  // The checkbox primitive does not take mixed state or a description as props.
   useLayoutEffect(() => {
     const input = checkbox.current?.querySelector('input')
-    if (input) input.indeterminate = mixed
+    if (!input) return
+    input.indeterminate = mixed
+    if (note) input.setAttribute('aria-describedby', noteId)
+    else input.removeAttribute('aria-describedby')
   })
   return h('li', null,
     h('div', { className: `${prefix}__tree-row` },
       h(Button, { type: 'button', size: 'sm', variant: 'ghost', onClick: toggle,
-        'aria-label': disclosureLabel, 'aria-expanded': open, 'aria-controls': groupId,
+        'aria-label': disclosureLabel, 'aria-expanded': open, 'aria-controls': branchId,
         className: `${prefix}__tree-disclosure`,
       }, h('span', { 'aria-hidden': true }, open ? '▾' : '▸')),
-      h('span', { ref: checkbox }, h(Checkbox, { label, checked: selected === total,
-        title: t(groupAction),
-        disabled: disabled || (!selected && remaining <= 0),
-        onChange: () => onChange(!clearGroup),
-      })),
-      mixed && h('span', { className: `${prefix}__note` },
-        t('treeGroupSelected').replace('{count}', String(selected)).replace('{total}', String(total))),
+      h('div', { className: `${prefix}__tree-choice` },
+        h('span', { ref: checkbox }, h(Checkbox, { label, checked, title: t(groupAction),
+          disabled: disabled || (!selected && remaining <= 0),
+          onChange: () => onChange(!clearGroup),
+        })),
+        note && h('span', { id: noteId, className: `${prefix}__note` }, note),
+      ),
     ),
-    h('ul', { id: groupId, className: `${prefix}__tree-branch`, hidden: !open }, open && children),
+    h('ul', { id: branchId, className: `${prefix}__tree-branch`, hidden: !open }, open && children),
   )
 }
 
-export function SelectionTree({ t, entries, selection, limit, disabled, labelledBy, onChange }: TreeProps) {
-  const tree = useMemo(() => makeGroups(entries), [entries])
+function UnavailableSelections({ t, entries, catalogReady, selection, savedSelection, disabled, onChange, groupIds }: SettingsTreeProps & {
+  groupIds: ReadonlySet<string>
+}) {
+  const headingId = useId()
+  const fields = new Set(entries.map(entry => entry.id))
+  const invalidRules = useMemo(() => new Set(selectionState({
+    fields: [], groupRules: [...new Set([...savedSelection.groupRules, ...selection.groupRules])],
+  }).invalidRules), [savedSelection.groupRules, selection.groupRules])
+
+  function ruleHasAvailableTarget(id: string) {
+    if (!id.startsWith('!')) return groupIds.has(id)
+    const target = id.slice(1)
+    return groupIds.has(target) || fields.has(target)
+  }
+
+  const unavailable = [
+    { key: 'groupRules', message: 'settingsInvalidRules', matches: (id: string) => invalidRules.has(id) },
+    { key: 'fields', message: 'settingsUnavailableFields', matches: (id: string) => catalogReady && !fields.has(id) },
+    { key: 'groupRules', message: 'settingsUnavailableRules', matches: (id: string) =>
+      catalogReady && !invalidRules.has(id) && !ruleHasAvailableTarget(id) },
+  ] as const
+
+  return unavailable.map(({ key, message, matches }) => {
+    const selected = new Set(selection[key])
+    // Keep removed entries visible until saved so the checkbox retains focus and can be toggled again.
+    const ids = [...new Set([...savedSelection[key], ...selected])].filter(matches)
+    if (!ids.length) return null
+    const id = `${headingId}-${message}`
+    const invalid = message === 'settingsInvalidRules'
+    return h('div', { key: message, className: `${prefix}__tree` },
+      h('p', { id, className: `${prefix}__${invalid ? 'error' : 'hint'}`, role: invalid ? 'alert' : undefined }, t(message)),
+      h('ul', { className: `${prefix}__tree-branch`, 'aria-labelledby': id }, ids.map(value =>
+        h('li', { key: value, className: `${prefix}__tree-leaf` }, h(Checkbox, {
+          label: value.trim() ? value : t('settingsBlankSelection'), checked: selected.has(value), disabled,
+          onChange: checked => onChange({
+            ...selection,
+            [key]: checked ? [...selection[key], value] : selection[key].filter(entry => entry !== value),
+          }),
+        })),
+      )),
+    )
+  })
+}
+
+export function SelectionTree(props: TreeProps) {
+  const { t, entries, disabled, labelledBy } = props
+  const withRules = props.kind === 'settings'
+  const { root, groupIds } = useMemo(() => makeGroups(entries, withRules), [entries, withRules])
   const [expanded, setExpanded] = useState(() => new Set<string>())
-  const selected = new Set(selection)
-  const remaining = Math.max(0, (limit ?? Infinity) - selected.size)
-  const selectionLabel = limit === undefined
+  const rules = withRules ? selectionState(props.selection) : undefined
+  const selected = new Set(withRules
+    ? entries.map(entry => entry.id).filter(id => rules?.includesField(id)) : props.selection)
+  const remaining = withRules ? Infinity : Math.max(0, props.limit - selected.size)
+  const selectionLabel = withRules
     ? t('treeSelected').replace('{count}', String(selected.size))
-    : t('treeSelectedLimited').replace('{count}', String(selected.size)).replace('{limit}', String(limit))
+    : t('treeSelectedLimited').replace('{count}', String(selected.size)).replace('{limit}', String(props.limit))
 
   function toggle(path: string) {
     setExpanded(current => {
@@ -106,7 +190,9 @@ export function SelectionTree({ t, entries, selection, limit, disabled, labelled
     })
   }
 
-  function select(ids: readonly string[], checked: boolean) {
+  function selectCredentials(ids: readonly string[], checked: boolean) {
+    if (props.kind !== 'credentials') return
+    const { selection, onChange } = props
     if (!checked) {
       const removed = new Set(ids)
       onChange(selection.filter(id => !removed.has(id)))
@@ -121,7 +207,10 @@ export function SelectionTree({ t, entries, selection, limit, disabled, labelled
         const checked = selected.has(node.id)
         return h('li', { key, className: `${prefix}__tree-leaf` }, h(Checkbox, {
           label: node.label, title: node.id, checked, disabled: disabled || (!checked && !remaining),
-          onChange: next => select([node.id], next),
+          onChange: next => {
+            if (props.kind === 'settings') props.onChange(updateSelection(props.selection, node.id, next))
+            else selectCredentials([node.id], next)
+          },
         }))
       }
       const path = [...parents, key]
@@ -129,13 +218,22 @@ export function SelectionTree({ t, entries, selection, limit, disabled, labelled
       const open = expanded.has(pathKey)
       return h(GroupRow, { key, t, label: node.label, open, toggle: () => toggle(pathKey), total: node.ids.length,
         selected: node.ids.filter(id => selected.has(id)).length, remaining, disabled,
-        onChange: checked => select(node.ids, checked), children: open && renderNodes(node.children, path),
+        includesNew: node.ruleId === undefined ? undefined : rules?.includesGroup(node.ruleId),
+        onChange: checked => {
+          if (props.kind === 'settings' && node.ruleId !== undefined) {
+            props.onChange(updateSelection(props.selection, node.ruleId, checked))
+          } else selectCredentials(node.ids, checked)
+        },
+        children: open && renderNodes(node.children, path),
       })
     })
   }
 
-  return h('div', { className: `${prefix}__tree` },
-    h('ul', { className: `${prefix}__tree-branch`, 'aria-labelledby': labelledBy }, renderNodes(tree, [])),
-    h('p', { role: 'status', className: `${prefix}__note` }, selectionLabel),
+  return h(Fragment, null,
+    entries.length > 0 && h('div', { className: `${prefix}__tree` },
+      h('ul', { className: `${prefix}__tree-branch`, 'aria-labelledby': labelledBy }, renderNodes(root, [])),
+      h('p', { role: 'status', className: `${prefix}__note` }, selectionLabel),
+    ),
+    withRules && h(UnavailableSelections, { ...props, groupIds }),
   )
 }

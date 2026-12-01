@@ -8,6 +8,7 @@ interface SyncSettings {
   username?: string
   auto?: boolean
   fields?: string[]
+  groupRules?: string[]
   passwordRef?: string
   passwordEnv?: string
   keyEnv?: string
@@ -23,7 +24,7 @@ interface ConfigSnapshot {
 export type ConfigChange =
   | { op: 'set'; path: ['sync', 'url' | 'username']; value: string }
   | { op: 'set'; path: ['sync', 'auto']; value: boolean }
-  | { op: 'set'; path: ['sync', 'fields']; value: string[] }
+  | { op: 'set'; path: ['sync', 'fields' | 'groupRules']; value: string[] }
 
 export interface ConfigForm {
   getSnapshot(): ConfigSnapshot

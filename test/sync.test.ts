@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
+import { SyncError } from '../src/error.ts'
 import { decodeSnapshot, encodeSnapshot, validateFields } from '../src/snapshot.ts'
 import type { SnapshotValue } from '../src/snapshot.ts'
 import { listSettingEntries } from '../src/settings-fields.ts'
@@ -129,6 +130,81 @@ test('automatically propagates one-sided changes and leaves divergent changes al
   assert.equal(home.value(), 7)
   assert.equal(remoteValue, 9)
   assert.equal(writes, 1)
+})
+
+test('group selection discovers new eligible fields and invalidates a preview before upload', async () => {
+  const options = { timeout: 5, draft: false, future: undefined as number | undefined }
+  const forms = [{
+    ns: 'example', revision: 1, value: { options, password: 'fixture', list: [1] },
+    secrets: [{ path: ['password'] }],
+  }]
+  let snapshot: Buffer | undefined
+  const transport: SnapshotTransport = {
+    read: async () => null,
+    write: async bytes => { snapshot = bytes },
+  }
+  const sync = createSync({
+    describe: options => {
+      assert.equal(options.redactSecrets, true)
+      return forms
+    },
+    mutate: async () => assert.fail('upload does not change local settings'),
+  })
+  const args = {
+    direction: 'push' as const, url: 'https://example.test/snapshot.bin', key, transport,
+    fields: [], groupRules: ['example:*', '!example:options.draft'],
+  }
+  const preview = await sync(args)
+  assert.deepEqual(preview.changed, ['example:options.timeout'])
+  assert.ok(preview.confirmation)
+  options.future = 9
+  await assert.rejects(sync({ ...args, confirmation: preview.confirmation }), /重新预览/)
+  assert.equal(snapshot, undefined)
+  const expanded = await sync(args)
+  assert.deepEqual(expanded.changed, ['example:options.future', 'example:options.timeout'])
+  assert.ok(expanded.confirmation)
+  await assert.rejects(sync({
+    ...args, groupRules: ['example:options.*', '!example:options.draft'], confirmation: expanded.confirmation,
+  }), /重新预览/)
+  await sync({ ...args, confirmation: expanded.confirmation })
+  assert.ok(snapshot)
+  assert.deepEqual([...decodeSnapshot(snapshot, key)], [
+    ['example:options.future', 9], ['example:options.timeout', 5],
+  ])
+})
+
+test('an added group member keeps existing automatic comparisons and requires a first manual sync', async () => {
+  const value = { existing: 1, added: undefined as number | undefined }
+  const sync = createSync({
+    describe: () => [{ ns: 'example', revision: 1, value }],
+    mutate: async () => assert.fail('only the local value changed'),
+  })
+  let remote = encodeSnapshot(new Map([['example:existing', 1]]), key)
+  const transport: SnapshotTransport = {
+    read: async () => ({ bytes: remote, etag: '"version"' }),
+    write: async bytes => { remote = bytes },
+  }
+  const args = {
+    direction: 'auto' as const, url: 'https://example.test/snapshot.bin', key, transport,
+    fields: [], groupRules: ['example:*'],
+  }
+  await sync(args)
+  value.existing = 2
+  value.added = 3
+  assert.match((await sync(args)).summary, /需要手动确认：example:added/)
+  assert.deepEqual([...decodeSnapshot(remote, key)], [['example:existing', 2]])
+})
+
+test('rejects invalid group rules before reading or writing a snapshot', async () => {
+  const sync = createSync(fixture(3).settings)
+  await assert.rejects(sync({
+    direction: 'push', url: 'https://example.test/snapshot.bin', key, fields: [field],
+    groupRules: ['agent-loop:*', '!agent-loop:bad.*.key'],
+    transport: {
+      read: async () => assert.fail('invalid selection must not read'),
+      write: async () => assert.fail('invalid selection must not write'),
+    },
+  }), /无效的分组规则/)
 })
 
 test('two devices preview, upload an encrypted snapshot, and apply the download', async t => {
@@ -269,4 +345,31 @@ test('reports which fields were saved before a later namespace rejects a pull', 
   assert.deepEqual(result.applied, [field])
   assert.match(result.summary, /已保存：agent-loop:maxParallelToolCalls/)
   assert.doesNotMatch(result.summary, /private config details/)
+})
+
+test('a group download stops and reports saved fields if the selection changes mid-write', async () => {
+  const fields = ['alpha:enabled', 'beta:enabled']
+  const bytes = encodeSnapshot(new Map(fields.map(name => [name, true])), key)
+  const writes: string[] = []
+  const sync = createSync({
+    describe: () => ['alpha', 'beta'].map(ns => ({ ns, value: { enabled: false }, revision: 1 })),
+    async mutate(ns) { writes.push(ns) },
+  })
+  const args = {
+    direction: 'pull' as const, url: 'https://example.test/settings.bin', key,
+    fields: [], groupRules: ['alpha:*', 'beta:*'],
+    checkActive() {
+      if (writes.length) throw new SyncError('同步范围已变化。请重新预览。')
+    },
+    transport: {
+      read: async () => ({ bytes, etag: '"1"' }),
+      write: async () => assert.fail('pull should not write the remote snapshot'),
+    },
+  }
+  const preview = await sync(args)
+  assert.deepEqual(preview.changed, fields)
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual(writes, ['alpha'])
+  assert.deepEqual(result.applied, ['alpha:enabled'])
+  assert.match(result.summary, /同步范围已变化。请重新预览。/)
 })

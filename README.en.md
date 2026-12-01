@@ -65,7 +65,10 @@ encryption key.
 ## What gets synced
 
 In Sync scope, expand plugins and setting groups, select fields, and click Save settings. Manual
-and automatic sync use the saved selection. You can also set `sync.fields` in the configuration patch.
+and automatic sync use the saved selection. Checking a group includes future syncable fields in it.
+Checking fields individually saves only those fields, even if you check every current field. You can
+uncheck a field or subgroup to exclude it from a selected group. You can also set `sync.fields` in
+the configuration patch to select specific fields.
 The encrypted settings snapshot can be up to 256 KiB. Update the plugin on both devices before
 syncing a snapshot with more than 128 fields.
 

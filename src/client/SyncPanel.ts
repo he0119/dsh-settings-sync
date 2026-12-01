@@ -2,6 +2,8 @@ import { createElement as h, useEffect, useMemo, useRef, useState, useSyncExtern
 import type { FormEvent, InputHTMLAttributes, MouseEvent } from 'react'
 import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { listSettingEntries } from '../settings-fields.ts'
+import { selectionState } from '../settings-selection.ts'
+import type { SettingsSelection } from '../settings-selection.ts'
 import type { ConfigChange, ConfigForm, Credentials, CredentialStatus, SettingsMirror } from './host.ts'
 import type { Translate } from './locales.ts'
 import { SelectionTree } from './SelectionTree.ts'
@@ -19,7 +21,7 @@ type Preview = PreviewRequest & { summary: string; confirmation: string }
 type CredentialPicker = CredentialTarget & { entries: string[]; selection: string[] }
 type Feedback = SyncTarget & { error: boolean; text: string }
 type AddressStatus = { error: boolean; message?: string }
-type DraftFields = { url: string; username: string; auto: boolean; fields: string[] }
+type DraftFields = { url: string; username: string; auto: boolean; selection: SettingsSelection }
 type Draft = DraftFields & { revision: number | undefined }
 
 interface SettingRowProps {
@@ -40,21 +42,23 @@ interface SyncPanelProps {
 
 const endpoint = '/api/dsh-settings-sync/run'
 const maxCredentialSelection = 128
-const emptyFields: string[] = []
+const emptySelection: readonly string[] = []
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
-function settingsTreeEntries(entries: readonly string[], selection: readonly string[], unavailable: string): TreeEntry[] {
-  const available = new Set(entries)
-  return [
-    ...entries.map(id => {
-      const separator = id.indexOf(':')
-      return { id, path: [id.slice(0, separator), ...id.slice(separator + 1).split('.')] }
-    }),
-    ...[...new Set(selection)].filter(id => !available.has(id)).map(id => ({ id, path: [unavailable, id] })),
-  ]
+function sameChoices(first: readonly string[], second: readonly string[]) {
+  if (first === second) return true
+  const choices = new Set(first)
+  return choices.size === new Set(second).size && second.every(id => choices.has(id))
+}
+
+function settingsTreeEntries(entries: readonly string[]): TreeEntry[] {
+  return entries.map(id => {
+    const separator = id.indexOf(':')
+    return { id, path: [id.slice(0, separator), ...id.slice(separator + 1).split('.')] }
+  })
 }
 
 function credentialsTreeEntries(entries: readonly string[], t: Translate): TreeEntry[] {
@@ -110,14 +114,22 @@ export function SyncPanel({ t, configForm, settingsMirror, getCredentials, subsc
   const username = draft?.username ?? address?.username ?? ''
   const accountChanged = url.trim() !== (address?.url ?? '') || username.trim() !== (address?.username ?? '')
   const auto = draft?.auto ?? address?.auto ?? false
-  const savedFields = address?.fields ?? emptyFields
-  const fields = draft?.fields ?? savedFields
-  const savedFieldSet = new Set(savedFields)
-  const fieldsChanged = fields.length !== savedFields.length || fields.some(id => !savedFieldSet.has(id))
-  const dirty = accountChanged || auto !== (address?.auto ?? false) || fieldsChanged || password !== '' || syncKey !== ''
+  const savedSelection = useMemo<SettingsSelection>(() => ({
+    fields: address?.fields ?? emptySelection,
+    groupRules: address?.groupRules ?? emptySelection,
+  }), [address?.fields, address?.groupRules])
+  const selection = draft?.selection ?? savedSelection
+  const selectionChanged = !sameChoices(selection.fields, savedSelection.fields) ||
+    !sameChoices(selection.groupRules, savedSelection.groupRules)
+  const dirty = accountChanged || auto !== (address?.auto ?? false) || selectionChanged || password !== '' || syncKey !== ''
   const settingEntries = useMemo(() => settingsView ? listSettingEntries(settingsView.namespaces) : [], [settingsView])
-  const settingNodes = useMemo(() => settingsTreeEntries(settingEntries, fields, t('settingsUnavailableGroup')),
-    [settingEntries, fields, t])
+  const settingNodes = useMemo(() => settingsTreeEntries(settingEntries), [settingEntries])
+  const savedState = useMemo(() => selectionState(savedSelection), [savedSelection])
+  const hasSavedSelection = useMemo(() => savedSelection.fields.some(savedState.includesField) ||
+    (savedSelection.groupRules.length > 0 && settingEntries.some(savedState.includesField)),
+  [savedSelection, settingEntries, savedState])
+  const validSavedRules = savedState.invalidRules.length === 0
+  const canPreviewSettings = validSavedRules && hasSavedSelection
   const credentialNodes = useMemo(() => credentialsTreeEntries(picker?.entries ?? [], t), [picker?.entries, t])
   const [autoStatus, setAutoStatus] = useState('')
   const addressBusy = saving || snapshot?.status === 'loading'
@@ -179,7 +191,7 @@ export function SyncPanel({ t, configForm, settingsMirror, getCredentials, subsc
 
   function edit<Field extends keyof DraftFields>(field: Field, value: DraftFields[Field]) {
     setDraft(current => ({
-      url, username, auto, fields, revision: current ? current.revision : snapshot?.revision, [field]: value,
+      url, username, auto, selection, revision: current ? current.revision : snapshot?.revision, [field]: value,
     }))
     setAddressStatus(null)
     setPreview(null)
@@ -220,7 +232,10 @@ export function SyncPanel({ t, configForm, settingsMirror, getCredentials, subsc
       if (configForm.getSnapshot().revision !== expected) throw new Error(t('settingsConflict'))
       const ops: ConfigChange[] = []
       if (parsed && parsed.href !== (address.url ?? '')) ops.push({ op: 'set', path: ['sync', 'url'], value: parsed.href })
-      if (fieldsChanged) ops.push({ op: 'set', path: ['sync', 'fields'], value: [...new Set(fields)].sort() })
+      if (selectionChanged) {
+        ops.push({ op: 'set', path: ['sync', 'fields'], value: [...new Set(selection.fields)].sort() })
+        ops.push({ op: 'set', path: ['sync', 'groupRules'], value: [...new Set(selection.groupRules)].sort() })
+      }
       const autoChanged = auto !== (address.auto ?? false)
       const enableAfterCredentials = autoChanged && auto && Boolean(password || syncKey)
       const autoOp: ConfigChange = { op: 'set', path: ['sync', 'auto'], value: auto }
@@ -272,7 +287,7 @@ export function SyncPanel({ t, configForm, settingsMirror, getCredentials, subsc
     const target = { scope, direction }
     const confirmation = 'confirmation' in intent ? intent.confirmation : undefined
     const isCredentials = scope === 'credentials'
-    if (configForm?.getSnapshot().revision !== snapshot?.revision || (!isCredentials && !savedFields.length)) return
+    if (configForm?.getSnapshot().revision !== snapshot?.revision || (!isCredentials && !canPreviewSettings)) return
     const listing = 'action' in intent
     const selection = 'selection' in intent ? intent.selection : undefined
     if (selection && (selection.length === 0 || selection.length > maxCredentialSelection)) return
@@ -353,12 +368,12 @@ export function SyncPanel({ t, configForm, settingsMirror, getCredentials, subsc
   function syncActions(scope: Scope) {
     const isCredentials = scope === 'credentials'
     const heading = `${prefix}-${scope}-actions`
-    const disabled = !address?.url || dirty || Boolean(addressBusy || pending) || (!isCredentials && !savedFields.length)
+    const disabled = !address?.url || dirty || Boolean(addressBusy || pending) || (!isCredentials && !canPreviewSettings)
     const button = { type: 'button', variant: 'outline', size: 'sm' } as const
     return h('section', { key: scope, className: `${prefix}__group`, 'aria-labelledby': heading },
       h('h3', { id: heading }, t(isCredentials ? 'credentialsOperations' : 'operations')),
       h('p', { className: `${prefix}__hint` }, t(isCredentials ? 'credentialsIntroduction' : 'introduction')),
-      !isCredentials && !savedFields.length && h('p', { className: `${prefix}__hint` }, t('settingsNoneSelected')),
+      !isCredentials && validSavedRules && !hasSavedSelection && h('p', { className: `${prefix}__hint` }, t('settingsNoneSelected')),
       !isCredentials && address?.auto && autoStatus && h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus),
       h('div', { className: `${prefix}__actions` },
         h(Button, { ...button, disabled,
@@ -375,7 +390,7 @@ export function SyncPanel({ t, configForm, settingsMirror, getCredentials, subsc
         h('h4', { id: `${prefix}-credential-picker`, tabIndex: -1, ref: pickerHeading },
           t(picker.direction === 'push' ? 'credentialsPush' : 'credentialsPull')),
         h('p', { className: `${prefix}__hint` }, t('credentialsSelectionHint')),
-        h(SelectionTree, { t, entries: credentialNodes, selection: picker.selection, limit: maxCredentialSelection, disabled,
+        h(SelectionTree, { kind: 'credentials', t, entries: credentialNodes, selection: picker.selection, limit: maxCredentialSelection, disabled,
           labelledBy: `${prefix}-credential-picker`, onChange: selection => setPicker({ ...picker, selection }),
         }),
         h('div', { className: `${prefix}__actions` },
@@ -453,11 +468,10 @@ export function SyncPanel({ t, configForm, settingsMirror, getCredentials, subsc
               onClick: () => { void settingsMirror.ensure() },
             }, t('retry')),
           ),
-          settingsView && (settingNodes.length
-            ? h(SelectionTree, { t, entries: settingNodes, selection: fields,
-              disabled: fieldDisabled, labelledBy: `${prefix}-settings-fields`, onChange: next => edit('fields', next),
-            })
-            : h('p', { role: 'status' }, t('settingsListEmpty'))),
+          settingsView && !settingNodes.length && h('p', { role: 'status' }, t('settingsListEmpty')),
+          h(SelectionTree, { kind: 'settings', catalogReady: Boolean(settingsView), t, entries: settingNodes, selection, savedSelection,
+            disabled: fieldDisabled, labelledBy: `${prefix}-settings-fields`, onChange: next => edit('selection', next),
+          }),
         ),
         h('div', { className: `${prefix}__actions` },
           h(Button, { type: 'submit', variant: 'primary', size: 'sm', disabled: fieldDisabled || !dirty }, t(saving ? 'saving' : 'save')),
