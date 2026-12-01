@@ -15,6 +15,7 @@ export const styles = [
   '.dsh-settings-sync__tag[data-configured=true] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }',
   '.dsh-settings-sync__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }',
   '.dsh-settings-sync__preview { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 8px; }',
+  '.dsh-settings-sync__credential-entries { display: grid; gap: 8px; max-block-size: 16rem; overflow: auto; padding: 3px; overflow-wrap: anywhere; }',
   '.dsh-settings-sync__summary { white-space: pre-wrap; overflow-wrap: anywhere; }',
   '.dsh-settings-sync__error { color: var(--dsw-alias-state-error-primary); }',
   '.dsh-settings-sync progress { width: 100%; }',

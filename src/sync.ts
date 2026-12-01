@@ -28,6 +28,7 @@ export interface ManualSyncInput {
   direction: 'push' | 'pull'
   confirmation?: string
   scope?: 'settings' | 'credentials'
+  selection?: readonly string[]
 }
 
 export type SyncInput = ManualSyncInput | { direction: 'auto'; confirmation?: string }

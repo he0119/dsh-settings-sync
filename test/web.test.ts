@@ -10,6 +10,7 @@ import { registerSyncRoute } from '../src/web.ts'
 test('web preview requires an authenticated route and only a fresh web confirmation can write', async t => {
   const key = Buffer.alloc(32, 7)
   let credentialPreviews = 0
+  let credentialLists = 0
   let writes = 0
   const sync = createSync({
     describe: () => [{ ns: 'example', value: { enabled: true }, revision: 1 }],
@@ -17,6 +18,7 @@ test('web preview requires an authenticated route and only a fresh web confirmat
   })
   const run = async (input: ManualSyncInput, signal: AbortSignal | undefined, channel: SyncChannel) => {
     if (input.scope === 'credentials') {
+      assert.deepEqual(input.selection, ['ref:EXAMPLE'])
       credentialPreviews++
       return { summary: 'credentials preview', changed: [], applied: [] }
     }
@@ -27,7 +29,11 @@ test('web preview requires an authenticated route and only a fresh web confirmat
     })
   }
   const registry: { route?: SyncRoute } = {}
-  const release = registerSyncRoute({ register(value) { registry.route = value; return () => { delete registry.route } } }, run)
+  const release = registerSyncRoute({ register(value) { registry.route = value; return () => { delete registry.route } } }, run, undefined, async direction => {
+    assert.equal(direction, 'pull')
+    credentialLists++
+    return { entries: ['ref:EXAMPLE'] }
+  })
   const { route } = registry
   assert.ok(route)
   assert.equal(route.auth, 'required')
@@ -49,7 +55,17 @@ test('web preview requires an authenticated route and only a fresh web confirmat
   assert.equal((await post({ direction: 'push' }, { 'x-dsh-settings-sync': '0' })).status, 403)
   assert.equal((await post({ direction: 'push', confirmation: 'invalid' })).status, 400)
   assert.equal((await post({ direction: 'push', scope: 'invalid' })).status, 400)
-  assert.equal((await post({ direction: 'push', scope: 'credentials' })).status, 200)
+  assert.equal((await post({ direction: 'push', scope: 'credentials' })).status, 400)
+  assert.equal((await post({ direction: 'push', scope: 'credentials', selection: [] })).status, 400)
+  assert.equal((await post({ direction: 'push', scope: 'credentials', selection: [0] })).status, 400)
+  assert.equal((await post({ direction: 'push', selection: ['ref:EXAMPLE'] })).status, 400)
+  assert.equal((await post({ direction: 'pull', scope: 'credentials', action: 'list', confirmation: '0'.repeat(64) })).status, 400)
+  const list = await post({ direction: 'pull', scope: 'credentials', action: 'list' })
+  assert.equal(list.status, 200)
+  assert.equal(list.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await list.json(), { entries: ['ref:EXAMPLE'] })
+  assert.equal(credentialLists, 1)
+  assert.equal((await post({ direction: 'push', scope: 'credentials', selection: ['ref:EXAMPLE'] })).status, 200)
   assert.equal(credentialPreviews, 1)
   assert.equal((await post({ direction: 'push', padding: 'x'.repeat(1024) })).status, 400)
   assert.equal((await post({ direction: 'push' }, { 'content-type': 'text/plain' })).status, 415)

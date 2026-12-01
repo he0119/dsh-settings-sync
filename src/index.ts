@@ -7,7 +7,7 @@ import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentia
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import Schema from '@deepseek-ai/schemastery'
 import { SyncError } from './error.ts'
-import { createCredentialSync } from './credential-sync.ts'
+import { createCredentialSync, listCredentialEntries } from './credential-sync.ts'
 import { registerSyncRoute } from './web.ts'
 import { encryptionKey } from './snapshot.ts'
 import { createSync } from './sync.ts'
@@ -39,7 +39,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     `webdav-${createHash('sha256').update(JSON.stringify([url, username])).digest('hex')}`)
   function runSync(input: ManualSyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<ManualSyncResult>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<{ summary: string }>
-  async function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel) {
+  function runSync(input: ManualSyncInput, callerSignal: AbortSignal, channel: 'web', listOnly: true): Promise<{ entries: string[] }>
+  async function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false) {
     const { direction, confirmation } = input
     const { url: configuredUrl, username: configuredUsername, passwordRef, passwordEnv, keyEnv, fields } = config.sync
     const ref = passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
@@ -88,14 +89,17 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       const filename = resolveSpec(provider.config).filename
       const remote = new URL(url)
       remote.pathname += '.credentials.bin'
-      return syncCredentials({
+      const options = {
         direction: input.direction, confirmation, url: remote.href, username,
         filename, transport: webdav(remote, { username, password, signal }),
         protectedRefs: [ref, passwordRef.get().trim(), passwordEnv.get().trim(), keyEnv.get(),
           'DSH_SETTINGS_SYNC_PASSWORD', 'DSH_SETTINGS_SYNC_KEY'],
         key, channel, signal,
-      })
+      }
+      if (listOnly) return { entries: await listCredentialEntries(options) }
+      return syncCredentials({ ...options, selection: input.selection ?? [] })
     }
+    if (listOnly) throw new SyncError('此操作需要选择凭据同步。')
     return sync({
       direction, confirmation, url: url.href, username,
       transport: webdav(url, { username, password, signal }), key, fields, signal, channel, checkActive,
@@ -108,6 +112,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     parameters: {
       direction: { type: 'string', enum: ['push', 'pull'], required: true, description: 'push uploads local settings, pull imports remote settings.' },
       scope: { type: 'string', enum: ['settings', 'credentials'], description: 'settings by default; credentials selects the local credentials document.' },
+      selection: { type: 'array', items: { type: 'string' }, description: 'Required for credentials. Choose exact IDs such as ref:NAME or record:scope/id. Keep the same selection for confirmation.' },
       confirmation: { type: 'string', description: 'Omit for preview. Pass the previous result’s confirmation after the user approves the displayed changes.' },
     },
     output: {
@@ -124,8 +129,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
         type: 'text', text: value.confirmation ? `${value.summary}\n确认值：${value.confirmation}` : value.summary,
       }],
     },
-    async execute({ direction, confirmation, scope }, exec) {
-      return runSync({ direction, confirmation, scope }, exec.signal, 'tool')
+    async execute({ direction, confirmation, scope, selection }, exec) {
+      return runSync({ direction, confirmation, scope, selection }, exec.signal, 'tool')
     },
   })
   ctx.effect(() => {
@@ -139,7 +144,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     webCtx.effect(() => registerSyncRoute(webCtx.webServer, runSync, () => {
       if (!config.sync.auto.get()) return '自动同步已关闭。'
       return autoStatus?.target === autoTarget() ? autoStatus.summary : '等待第一次自动检查。'
-    }), 'settings sync web route')
+    }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true)), 'settings sync web route')
   })
   ctx.effect(() => {
     const timer = setInterval(async () => {

@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, InputHTMLAttributes, MouseEvent } from 'react'
-import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Checkbox, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './host.ts'
 import type { Translate } from './locales.ts'
 import { prefix, styles } from './styles.ts'
@@ -8,8 +8,12 @@ import { prefix, styles } from './styles.ts'
 type Direction = 'push' | 'pull'
 type Scope = 'settings' | 'credentials'
 type SyncTarget = { scope: Scope; direction: Direction }
-type Pending = SyncTarget & { phase: 'applying' | 'previewing' }
-type Preview = SyncTarget & { summary: string; confirmation: string }
+type CredentialTarget = { scope: 'credentials'; direction: Direction }
+type ListRequest = CredentialTarget & { action: 'list' }
+type PreviewRequest = { scope: 'settings'; direction: Direction } | (CredentialTarget & { selection: string[] })
+type Pending = SyncTarget & { phase: 'applying' | 'previewing' | 'listingCredentials' }
+type Preview = PreviewRequest & { summary: string; confirmation: string }
+type CredentialPicker = CredentialTarget & { entries: string[]; selection: string[] }
 type Feedback = SyncTarget & { error: boolean; text: string }
 type AddressStatus = { error: boolean; message?: string }
 type DraftFields = { url: string; username: string; auto: boolean }
@@ -31,6 +35,7 @@ interface SyncPanelProps {
 }
 
 const endpoint = '/api/dsh-settings-sync/run'
+const maxCredentialSelection = 128
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -54,6 +59,7 @@ function SettingRow({ id, label, hint, state, input }: SettingRowProps) {
 export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials }: SyncPanelProps) {
   const [pending, setPending] = useState<Pending | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
+  const [picker, setPicker] = useState<CredentialPicker | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [snapshot, setSnapshot] = useState(() => configForm?.getSnapshot())
   const [draft, setDraft] = useState<Draft | null>(null)
@@ -74,9 +80,10 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const dirty = accountChanged || auto !== (address?.auto ?? false) || password !== '' || syncKey !== ''
   const [autoStatus, setAutoStatus] = useState('')
   const addressBusy = saving ? 'saving' : snapshot?.status === 'loading' ? 'loadingAddress' : null
-  const active = useRef<{ controller: AbortController; applying: boolean } | null>(null)
+  const active = useRef<{ controller: AbortController; scope: Scope; applying: boolean } | null>(null)
   const previewButton = useRef<HTMLButtonElement>(null)
   const previewHeading = useRef<HTMLHeadingElement>(null)
+  const pickerHeading = useRef<HTMLHeadingElement>(null)
   const feedbackElement = useRef<HTMLParagraphElement>(null)
   const mounted = useRef(false)
 
@@ -92,6 +99,11 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     setSnapshot(configForm.getSnapshot())
     return configForm.subscribe(() => setSnapshot(configForm.getSnapshot()))
   }, [configForm])
+  useEffect(() => {
+    if (active.current?.scope === 'credentials' && !active.current.applying) active.current.controller.abort()
+    setPicker(null)
+    setPreview(current => current?.scope === 'credentials' ? null : current)
+  }, [configForm, snapshot?.revision, address?.url, address?.username, ref, keyRef, credentialGeneration])
   useEffect(() => {
     let disposed = false
     setCredentialInfo(null)
@@ -127,6 +139,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     }))
     setAddressStatus(null)
     setPreview(null)
+    setPicker(null)
     setFeedback(null)
   }
 
@@ -144,6 +157,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     setSaving(true)
     setAddressStatus(null)
     setPreview(null)
+    setPicker(null)
     setFeedback(null)
     try {
       const parsed = new URL(url.trim())
@@ -199,31 +213,44 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   useEffect(() => {
     if (!pending && document.activeElement === document.body) {
       if (preview) previewHeading.current?.focus()
+      else if (picker) pickerHeading.current?.focus()
       else if (feedback) feedbackElement.current?.focus()
     }
-  }, [pending, preview, feedback])
+  }, [pending, preview, picker, feedback])
 
-  async function request(intent: SyncTarget | Preview) {
+  async function request(intent: ListRequest | PreviewRequest | Preview) {
     if (active.current || addressBusy || dirty || !address?.url) return
     if ('confirmation' in intent && intent !== preview) return
     const { scope, direction } = intent
     const target = { scope, direction }
     const confirmation = 'confirmation' in intent ? intent.confirmation : undefined
     const isCredentials = scope === 'credentials'
+    if (isCredentials && configForm?.getSnapshot().revision !== snapshot?.revision) return
+   const listing = 'action' in intent
+   const selection = 'selection' in intent ? intent.selection : undefined
+    if (selection && (selection.length === 0 || selection.length > maxCredentialSelection)) return
     const controller = new AbortController()
-    active.current = { controller, applying: Boolean(confirmation) }
-    setPending({ ...target, phase: confirmation ? 'applying' : 'previewing' })
+    active.current = { controller, scope, applying: Boolean(confirmation) }
+    setPending({ ...target, phase: listing ? 'listingCredentials' : confirmation ? 'applying' : 'previewing' })
     setFeedback(null)
     setPreview(null)
+    setPicker(null)
     try {
       const response = await fetch(endpoint, {
         method: 'POST', credentials: 'same-origin', signal: controller.signal,
         headers: { 'content-type': 'application/json', 'x-dsh-settings-sync': '1' },
-        body: JSON.stringify({ ...target, confirmation }),
+        body: JSON.stringify(listing ? intent : { ...target, selection, confirmation }),
       })
       const result: unknown = await response.json()
-      if (!mounted.current) return
-      if (!response.ok) {
+      if (!mounted.current || controller.signal.aborted) return
+      if (listing) {
+        const entries = isObject(result) ? result.entries : undefined
+        if (!response.ok || !Array.isArray(entries) || !entries.every(entry =>
+          typeof entry === 'string' && (entry.startsWith('ref:') || entry.startsWith('record:')),
+        )) throw new Error('Invalid credential list')
+        if (entries.length) setPicker({ scope: 'credentials', direction, entries: [...new Set<string>(entries)], selection: [] })
+        else setFeedback({ ...target, error: false, text: t('credentialsListEmpty') })
+      } else if (!response.ok) {
         // Credential errors use fixed text. Successful responses contain only a summary and counts.
         setFeedback({ ...target, error: true, text: isCredentials
           ? t('credentialsRequestFailed')
@@ -232,7 +259,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         if (!isObject(result) || typeof result.summary !== 'string') throw new Error('Invalid sync response')
         const { summary } = result
         if (typeof result.confirmation === 'string' && result.confirmation) {
-          setPreview({ ...target, confirmation: result.confirmation, summary })
+          setPreview({ ...intent, confirmation: result.confirmation, summary })
         } else if (confirmation) {
           if (!Array.isArray(result.applied) || !Array.isArray(result.changed)) throw new Error('Invalid sync result')
           setFeedback({ ...target, error: result.applied.length < result.changed.length, text: summary })
@@ -241,8 +268,9 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         }
       }
     } catch {
+      if (controller.signal.aborted) return
       const message = isCredentials
-        ? t(confirmation ? 'credentialsOutcomeUnknown' : 'credentialsRequestFailed')
+        ? t(listing ? 'credentialsListFailed' : confirmation ? 'credentialsOutcomeUnknown' : 'credentialsRequestFailed')
         : t(confirmation ? 'outcomeUnknown' : 'requestFailed')
       if (mounted.current) setFeedback({ ...target, error: true, text: message })
     } finally {
@@ -254,11 +282,24 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   function start(event: MouseEvent<HTMLButtonElement>, target: SyncTarget) {
     if (active.current) return
     previewButton.current = event.currentTarget
-    void request(target)
+    const { scope, direction } = target
+    if (scope === 'credentials') void request({ scope, direction, action: 'list' })
+    else void request({ scope, direction })
+  }
+
+  function selectCredential(entry: string, checked: boolean) {
+   setPicker(current => {
+      if (!current?.entries.includes(entry)) return current
+      const { selection } = current
+      if (!checked) return { ...current, selection: selection.filter(value => value !== entry) }
+      if (selection.length >= maxCredentialSelection || selection.includes(entry)) return current
+      return { ...current, selection: [...selection, entry] }
+    })
   }
 
   function cancel() {
     setPreview(null)
+    setPicker(null)
     previewButton.current?.focus()
   }
 
@@ -291,6 +332,26 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       ),
       pending?.scope === scope && h('div', { role: 'status' },
         h('p', null, t(pending.phase)), h('progress', { 'aria-label': t(pending.phase) }),
+      ),
+      isCredentials && picker && h('div', { className: `${prefix}__preview` },
+        h('h4', { id: `${prefix}-credential-picker`, tabIndex: -1, ref: pickerHeading },
+          t(picker.direction === 'push' ? 'credentialsPush' : 'credentialsPull')),
+        h('p', { className: `${prefix}__hint` }, t('credentialsSelectionHint')),
+        h('div', { className: `${prefix}__credential-entries`, role: 'group', 'aria-labelledby': `${prefix}-credential-picker` },
+          picker.entries.map(entry => {
+            const checked = picker.selection.includes(entry)
+            return h(Checkbox, { key: entry, checked, label: entry,
+              disabled: disabled || (!checked && picker.selection.length >= maxCredentialSelection),
+              onChange: next => selectCredential(entry, next),
+            })
+          }),
+        ),
+        h('div', { className: `${prefix}__actions` },
+          h(Button, { ...button, onClick: cancel }, t('cancel')),
+          h(Button, { ...button, disabled: disabled || !picker.selection.length,
+            onClick: () => void request({ scope: picker.scope, direction: picker.direction, selection: picker.selection }),
+          }, t(picker.direction === 'push' ? 'previewCredentialPush' : 'previewCredentialPull')),
+        ),
       ),
       preview?.scope === scope && h('div', { className: `${prefix}__preview` },
         h('h4', { tabIndex: -1, ref: previewHeading }, t('preview')),
@@ -326,7 +387,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           state: secretState(ref),
           input: {
             type: 'password', autoComplete: 'new-password', value: password, maxLength: 1024, disabled: passwordDisabled,
-            onChange: event => { setPassword(event.currentTarget.value); setAddressStatus(null); setPreview(null); setFeedback(null) },
+            onChange: event => { setPassword(event.currentTarget.value); setAddressStatus(null); setPreview(null); setPicker(null); setFeedback(null) },
           },
         }),
         h(SettingRow, { id: `${prefix}-key`, label: t('syncKey'),
@@ -335,7 +396,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           input: {
             type: 'password', autoComplete: 'new-password', value: syncKey,
             disabled: fieldDisabled || !credentials || credentialInfo?.[keyRef]?.writable === false,
-            onChange: event => { setSyncKey(event.currentTarget.value); setAddressStatus(null); setPreview(null); setFeedback(null) },
+            onChange: event => { setSyncKey(event.currentTarget.value); setAddressStatus(null); setPreview(null); setPicker(null); setFeedback(null) },
           },
         }),
         h('div', { className: `${prefix}__row` },

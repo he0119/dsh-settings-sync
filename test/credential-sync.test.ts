@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
-import { createCredentialSync, decodeCredentialSnapshot, encodeCredentialSnapshot } from '../src/credential-sync.ts'
+import { createCredentialSync, decodeCredentialSnapshot, encodeCredentialSnapshot, listCredentialEntries } from '../src/credential-sync.ts'
 import { encodeSnapshot, MAX_SNAPSHOT_BYTES } from '../src/snapshot.ts'
 import type { RemoteSnapshot, SnapshotTransport } from '../src/webdav.ts'
 
@@ -34,22 +34,22 @@ async function fixture(t: TestContext, local?: string, remote: RemoteSnapshot | 
     directory, filename, run: createCredentialSync(), readRemote: () => remote, writes: () => writes,
     setRemote: (next: RemoteSnapshot | null) => { remote = next },
     args: { url: 'https://dav.example.test/credentials.bin', username: 'fixture-user', transport, key, filename,
-      protectedRefs: ['SYNC_KEY', 'DAV_PASSWORD'], channel: 'web' },
+      protectedRefs: ['SYNC_KEY', 'DAV_PASSWORD'], channel: 'web', selection: ['ref:FAKE_KEY'] },
   }
 }
 
-test('push previews only counts and merges the whole eligible credential set into encrypted remote data', async t => {
+test('push previews only counts and merges selected credentials into encrypted remote data', async t => {
   const local = [sample, '  SYNC_KEY: never-upload-key', '  DAV_PASSWORD: never-upload-password', 'records:',
     '  testing/api:', '    kind: api-key', '    env: {FAKE_ENV: pretend-environment}',
     '  testing/access:', '    kind: grant', '    payload: {token: pretend-token, scopes: [read, write]}',
     '  dsh-settings-sync/internal:', '    kind: api-key', '    key: never-upload-record', 'foreign: ignore-source-field', ''].join('\n').replace('pretend-source\n\n', 'pretend-source\n')
-  const remote = snapshot('version: 1\nrefs: {FAKE_KEY: pretend-old, REMOTE_KEY: pretend-remote, SYNC_KEY: old-protected}\n')
+  const remote = snapshot('version: 1\nrefs: {FAKE_KEY: pretend-old, REMOTE_KEY: pretend-remote, SYNC_KEY: old-protected}\nrecords:\n  testing/api: {kind: api-key, key: keep-remote-key}\n  dsh-settings-sync/internal: {kind: api-key, key: keep-own-record}\n')
   const { run, args, writes, readRemote, filename } = await fixture(t, local, remote)
-  const push = { ...args, direction: 'push' as const }
+  const push = { ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY', 'record:testing/access'] }
   const preview = await run(push)
   assert.deepEqual(preview.changed, marker)
   assert.deepEqual(preview.applied, [])
-  assert.match(preview.summary, /新增 2 项，覆盖同名凭据 1 项。移除远端受保护凭据 1 项/)
+  assert.match(preview.summary, /新增 1 项，覆盖同名凭据 1 项。/)
   assert.doesNotMatch(JSON.stringify(preview), /FAKE_KEY|testing\/access|pretend-|never-upload-/)
   assert.equal(writes(), 0)
   assert.ok(preview.confirmation)
@@ -62,8 +62,9 @@ test('push previews only counts and merges the whole eligible credential set int
     assert.equal(bytes.includes(text), false)
   }
   const saved = decodeCredentialSnapshot(bytes, key)
-  assert.deepEqual(saved.refs, new Map([['FAKE_KEY', 'pretend-source'], ['REMOTE_KEY', 'pretend-remote']]))
-  assert.deepEqual(saved.records, new Map([...parse(local).records].filter(([name]) => name.startsWith('testing/'))))
+  const previous = decodeCredentialSnapshot(remote.bytes, key)
+  assert.deepEqual(saved.refs, new Map([...previous.refs, ['FAKE_KEY', 'pretend-source']]))
+  assert.deepEqual(saved.records, new Map([...previous.records, ['testing/access', parse(local).records.get('testing/access')!]]))
   assert.deepEqual((await run(push)).changed, [])
 })
 
@@ -71,15 +72,15 @@ test('pull preserves protected and local-only entries and atomically updates ref
   const local = '# keep-this-comment\nversion: 1\nrefs: {FAKE_KEY: pretend-old, LOCAL_KEY: pretend-local, DAV_PASSWORD: stay-local}\n' +
     'records:\n  testing/access: {kind: grant, payload: pretend-old-grant}\n' +
     '  dsh-settings-sync/internal: {kind: api-key, key: stay-local-too}\nforeign: 9007199254740993\n'
-  const remote = snapshot(sample + '  REMOTE_KEY: pretend-remote\n  DAV_PASSWORD: stay-remote\nrecords:\n' +
+  const remote = snapshot(sample + '  REMOTE_KEY: pretend-remote\n  LOCAL_KEY: stay-remote-local-key\n  DAV_PASSWORD: stay-remote\nrecords:\n' +
     '  testing/access: {kind: grant, payload: {token: pretend-new}}\n' +
     '  dsh-settings-sync/internal: {kind: api-key, key: stay-remote-too}\n')
   const { run, args, filename, directory, writes } = await fixture(t, local, remote)
-  const pull = { ...args, direction: 'pull' as const }
+  const pull = { ...args, direction: 'pull' as const, selection: ['ref:FAKE_KEY', 'record:testing/access'] }
   const preview = await run(pull)
   assert.deepEqual(preview.changed, marker)
   assert.deepEqual(preview.applied, [])
-  assert.match(preview.summary, /新增 1 项，覆盖同名凭据 2 项/)
+  assert.match(preview.summary, /新增 0 项，覆盖同名凭据 2 项/)
   assert.doesNotMatch(JSON.stringify(preview), /FAKE_KEY|pretend-|stay-/)
   assert.equal(await readFile(filename, 'utf8'), local)
   assert.ok(preview.confirmation)
@@ -88,13 +89,68 @@ test('pull preserves protected and local-only entries and atomically updates ref
   assert.match(updated, /# keep-this-comment/)
   assert.match(updated, /foreign: 9007199254740993/)
   assert.deepEqual(parse(updated).refs, new Map([['FAKE_KEY', 'pretend-source'], ['LOCAL_KEY', 'pretend-local'],
-    ['REMOTE_KEY', 'pretend-remote'], ['DAV_PASSWORD', 'stay-local']]))
+    ['DAV_PASSWORD', 'stay-local']]))
   assert.deepEqual(parse(updated).records, new Map([['testing/access', { kind: 'grant', payload: { token: 'pretend-new' } }],
     ['dsh-settings-sync/internal', { kind: 'api-key', key: 'stay-local-too' }]]))
   assert.equal(writes(), 0)
   assert.deepEqual(await readdir(directory), [pathName])
   if (process.platform !== 'win32') assert.equal((await stat(filename)).mode & 0o777, 0o600)
   assert.deepEqual((await run(pull)).changed, [])
+})
+
+test('name listing reads only the selected source and sorts eligible names without values', async t => {
+  const local = 'version: 1\nrefs: {Z_LOCAL: pretend-z, DAV_PASSWORD: pretend-protected, A_LOCAL: pretend-a}\nrecords:\n' +
+    '  testing/zeta: {kind: api-key, key: pretend-zeta}\n  dsh-settings-sync/internal: {kind: api-key, key: pretend-own}\n'
+  const remote = snapshot('version: 1\nrefs: {SYNC_KEY: pretend-protected, REMOTE_KEY: pretend-remote}\nrecords:\n' +
+    '  testing/alpha: {kind: grant, payload: pretend-alpha}\n  dsh-settings-sync/internal: {kind: api-key, key: pretend-own}\n')
+  const { args, directory, writes, setRemote } = await fixture(t, local, remote)
+  const transport = { ...args.transport, async read() { assert.fail('push listing contacted the remote') } }
+  assert.deepEqual(await listCredentialEntries({ ...args, direction: 'push', transport }),
+    ['record:testing/zeta', 'ref:A_LOCAL', 'ref:Z_LOCAL'])
+  const unreadableLocal = join(directory, 'malformed.yaml')
+  await writeFile(unreadableLocal, 'pretend-invalid-yaml: [', { mode: 0o600 })
+  const pull = { ...args, direction: 'pull' as const, filename: unreadableLocal }
+  assert.deepEqual(await listCredentialEntries(pull), ['record:testing/alpha', 'ref:REMOTE_KEY'])
+  setRemote(null)
+  assert.deepEqual(await listCredentialEntries(pull), [])
+  assert.deepEqual(await listCredentialEntries({ ...args, direction: 'push', filename: join(directory, 'absent.yaml') }), [])
+  assert.equal(writes(), 0)
+})
+
+test('sync requires an explicit bounded selection and rejects unavailable names without disclosing them', async t => {
+  const local = `${sample}  SYNC_KEY: pretend-protected\nrecords:\n  dsh-settings-sync/internal: {kind: api-key, key: pretend-own}\n`
+  const { run, args, writes, filename, setRemote } = await fixture(t, local, snapshot(local))
+  const { selection: _selection, ...rest } = args
+  const expected = { message: '凭据选择无效或已不可用。请重新列出并选择凭据。' }
+  for (const direction of ['push', 'pull'] as const) {
+    // @ts-expect-error Deliberately omit the required selection.
+    await assert.rejects(run({ ...rest, direction }), expected)
+    for (const selection of [[], Array<string>(129).fill('ref:FAKE_KEY'), ['ref:FAKE_KEY', 'ref:FAKE_MISSING'],
+      ['ref:SYNC_KEY'], ['record:dsh-settings-sync/internal']]) {
+      await assert.rejects(run({ ...args, direction, selection }), expected)
+    }
+  }
+  setRemote(null)
+  await assert.rejects(run({ ...args, direction: 'pull' }), expected)
+  assert.equal(writes(), 0)
+  assert.equal(await readFile(filename, 'utf8'), local)
+})
+
+test('confirmation rejects any added, removed or substituted selection and accepts reordered duplicates', async t => {
+  const local = `${sample}  SECOND_KEY: pretend-second\n  THIRD_KEY: pretend-third\n`
+  const { run, args, writes, readRemote } = await fixture(t, local)
+  const push = { ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY', 'ref:SECOND_KEY'] }
+  const { confirmation } = await run(push)
+  assert.ok(confirmation)
+  for (const selection of [['ref:FAKE_KEY'], ['ref:FAKE_KEY', 'ref:SECOND_KEY', 'ref:THIRD_KEY'],
+    ['ref:FAKE_KEY', 'ref:THIRD_KEY']]) {
+    await assert.rejects(run({ ...push, selection, confirmation }), /请重新预览/)
+  }
+  assert.equal(writes(), 0)
+  const selection = ['ref:SECOND_KEY', 'ref:FAKE_KEY', 'ref:SECOND_KEY']
+  assert.deepEqual((await run({ ...push, selection, confirmation })).applied, marker)
+  assert.deepEqual(decodeCredentialSnapshot(readRemote()!.bytes, key).refs,
+    new Map([['FAKE_KEY', 'pretend-source'], ['SECOND_KEY', 'pretend-second']]))
 })
 
 test('the confirmation binds all local bytes, both remote bytes and version, path, target, channel and direction', async t => {
