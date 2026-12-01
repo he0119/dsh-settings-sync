@@ -1,6 +1,7 @@
 import type { CredentialInfo } from '@deepseek-ai/dsh-credentials/types'
 import type { ComponentType } from 'react'
 import type { dictionaries } from './locales.ts'
+import type { SettingsFieldSource } from '../settings-fields.ts'
 
 interface SyncSettings {
   url?: string
@@ -28,6 +29,16 @@ export interface ConfigForm {
   getSnapshot(): ConfigSnapshot
   subscribe(listener: () => void): () => void
   mutate(changes: readonly ConfigChange[], expectedRevision?: number): Promise<boolean>
+}
+
+export interface SettingsMirror {
+  getSnapshot(): {
+    status: 'idle' | 'loading' | 'ready'
+    view: { namespaces: readonly SettingsFieldSource[] } | undefined
+    error: string | null
+  }
+  subscribe(listener: () => void): () => void
+  ensure(): Promise<void>
 }
 
 export type CredentialStatus = Record<string, CredentialInfo>

@@ -40,7 +40,7 @@ interface TreeProps {
   t: Translate
   entries: readonly TreeEntry[]
   selection: readonly string[]
-  limit: number
+  limit?: number
   disabled: boolean
   labelledBy: string
   onChange: (selection: string[]) => void
@@ -64,6 +64,7 @@ function GroupRow({ t, label, open, toggle, total, selected, remaining, disabled
   const groupId = useId()
   const mixed = selected > 0 && selected < total
   const clearGroup = selected === total || (selected > 0 && remaining === 0)
+  const groupAction = clearGroup ? 'treeClearGroup' : remaining < total - selected ? 'treeSelectGroupLimited' : 'treeSelectGroup'
   const disclosureLabel = t(open ? 'treeCollapse' : 'treeExpand').replace('{group}', () => label)
   // The official checkbox uses a native input and does not expose its mixed-state property.
   useLayoutEffect(() => {
@@ -77,10 +78,12 @@ function GroupRow({ t, label, open, toggle, total, selected, remaining, disabled
         className: `${prefix}__tree-disclosure`,
       }, h('span', { 'aria-hidden': true }, open ? '▾' : '▸')),
       h('span', { ref: checkbox }, h(Checkbox, { label, checked: selected === total,
-        title: t(clearGroup ? 'treeClearGroup' : 'treeSelectGroup'),
+        title: t(groupAction),
         disabled: disabled || (!selected && remaining <= 0),
         onChange: () => onChange(!clearGroup),
       })),
+      mixed && h('span', { className: `${prefix}__note` },
+        t('treeGroupSelected').replace('{count}', String(selected)).replace('{total}', String(total))),
     ),
     h('ul', { id: groupId, className: `${prefix}__tree-branch`, hidden: !open }, open && children),
   )
@@ -90,7 +93,10 @@ export function SelectionTree({ t, entries, selection, limit, disabled, labelled
   const tree = useMemo(() => makeGroups(entries), [entries])
   const [expanded, setExpanded] = useState(() => new Set<string>())
   const selected = new Set(selection)
-  const remaining = Math.max(0, limit - selected.size)
+  const remaining = Math.max(0, (limit ?? Infinity) - selected.size)
+  const selectionLabel = limit === undefined
+    ? t('treeSelected').replace('{count}', String(selected.size))
+    : t('treeSelectedLimited').replace('{count}', String(selected.size)).replace('{limit}', String(limit))
 
   function toggle(path: string) {
     setExpanded(current => {
@@ -130,8 +136,6 @@ export function SelectionTree({ t, entries, selection, limit, disabled, labelled
 
   return h('div', { className: `${prefix}__tree` },
     h('ul', { className: `${prefix}__tree-branch`, 'aria-labelledby': labelledBy }, renderNodes(tree, [])),
-    h('p', { role: 'status', className: `${prefix}__note` },
-      t('treeSelected').replace('{count}', String(selected.size)).replace('{limit}', String(limit)),
-    ),
+    h('p', { role: 'status', className: `${prefix}__note` }, selectionLabel),
   )
 }

@@ -1,7 +1,8 @@
 import { createElement as h, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, InputHTMLAttributes, MouseEvent } from 'react'
 import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './host.ts'
+import { listSettingEntries } from '../settings-fields.ts'
+import type { ConfigChange, ConfigForm, Credentials, CredentialStatus, SettingsMirror } from './host.ts'
 import type { Translate } from './locales.ts'
 import { SelectionTree } from './SelectionTree.ts'
 import type { TreeEntry } from './SelectionTree.ts'
@@ -20,7 +21,6 @@ type Feedback = SyncTarget & { error: boolean; text: string }
 type AddressStatus = { error: boolean; message?: string }
 type DraftFields = { url: string; username: string; auto: boolean; fields: string[] }
 type Draft = DraftFields & { revision: number | undefined }
-type SettingsList = { status: 'loading' | 'error' } | { status: 'ready'; entries: string[] }
 
 interface SettingRowProps {
   id: string
@@ -33,12 +33,13 @@ interface SettingRowProps {
 interface SyncPanelProps {
   t: Translate
   configForm: ConfigForm | undefined
+  settingsMirror: SettingsMirror
   getCredentials: () => Credentials | undefined
   subscribeCredentials: (listener: () => void) => () => void
 }
 
 const endpoint = '/api/dsh-settings-sync/run'
-const maxSelection = 128
+const maxCredentialSelection = 128
 const emptyFields: string[] = []
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -81,15 +82,20 @@ function SettingRow({ id, label, hint, state, input }: SettingRowProps) {
   )
 }
 
-export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials }: SyncPanelProps) {
+export function SyncPanel({ t, configForm, settingsMirror, getCredentials, subscribeCredentials }: SyncPanelProps) {
   const [pending, setPending] = useState<Pending | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [picker, setPicker] = useState<CredentialPicker | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [snapshot, setSnapshot] = useState(() => configForm?.getSnapshot())
   const [draft, setDraft] = useState<Draft | null>(null)
-  const [settingsList, setSettingsList] = useState<SettingsList>({ status: 'loading' })
-  const [settingsListAttempt, setSettingsListAttempt] = useState(0)
+  const settingsStore = useMemo(() => ({
+    subscribe: settingsMirror.subscribe.bind(settingsMirror),
+    getSnapshot: settingsMirror.getSnapshot.bind(settingsMirror),
+  }), [settingsMirror])
+  const settingsList = useSyncExternalStore(settingsStore.subscribe, settingsStore.getSnapshot)
+  const settingsView = settingsList.view
+  const settingsListLoading = !settingsView && (settingsList.status === 'loading' || settingsList.error === null)
   const [password, setPassword] = useState('')
   const [syncKey, setSyncKey] = useState('')
   const [addressStatus, setAddressStatus] = useState<AddressStatus | null>(null)
@@ -109,11 +115,12 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const savedFieldSet = new Set(savedFields)
   const fieldsChanged = fields.length !== savedFields.length || fields.some(id => !savedFieldSet.has(id))
   const dirty = accountChanged || auto !== (address?.auto ?? false) || fieldsChanged || password !== '' || syncKey !== ''
-  const settingNodes = useMemo(() => settingsList.status === 'ready'
-    ? settingsTreeEntries(settingsList.entries, fields, t('settingsUnavailableGroup')) : [], [settingsList, fields, t])
+  const settingEntries = useMemo(() => settingsView ? listSettingEntries(settingsView.namespaces) : [], [settingsView])
+  const settingNodes = useMemo(() => settingsTreeEntries(settingEntries, fields, t('settingsUnavailableGroup')),
+    [settingEntries, fields, t])
   const credentialNodes = useMemo(() => credentialsTreeEntries(picker?.entries ?? [], t), [picker?.entries, t])
   const [autoStatus, setAutoStatus] = useState('')
-  const addressBusy = saving ? 'saving' : snapshot?.status === 'loading' ? 'loadingAddress' : null
+  const addressBusy = saving || snapshot?.status === 'loading'
   const active = useRef<{ controller: AbortController; scope: Scope; applying: boolean } | null>(null)
   const previewButton = useRef<HTMLButtonElement>(null)
   const previewHeading = useRef<HTMLHeadingElement>(null)
@@ -134,28 +141,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     return configForm.subscribe(() => setSnapshot(configForm.getSnapshot()))
   }, [configForm])
   useEffect(() => {
-    const controller = new AbortController()
-    setSettingsList({ status: 'loading' })
-    async function load() {
-      try {
-        const response = await fetch(endpoint, {
-          method: 'POST', credentials: 'same-origin', signal: controller.signal,
-          headers: { 'content-type': 'application/json', 'x-dsh-settings-sync': '1' },
-          body: JSON.stringify({ scope: 'settings', action: 'list', direction: 'push' }),
-        })
-        const result: unknown = await response.json()
-        const entries = isObject(result) ? result.entries : undefined
-        if (!response.ok || !Array.isArray(entries) || !entries.every(entry =>
-          typeof entry === 'string' && /^[^:]+:[^:]+$/.test(entry),
-        )) throw new Error('Invalid settings list')
-        if (!controller.signal.aborted) setSettingsList({ status: 'ready', entries: [...new Set<string>(entries)] })
-      } catch {
-        if (!controller.signal.aborted) setSettingsList({ status: 'error' })
-      }
-    }
-    void load()
-    return () => controller.abort()
-  }, [configForm, settingsListAttempt])
+    void settingsMirror.ensure()
+  }, [settingsMirror])
   useEffect(() => {
     if (active.current?.scope === 'credentials' && !active.current.applying) active.current.controller.abort()
     setPicker(null)
@@ -288,7 +275,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     if (configForm?.getSnapshot().revision !== snapshot?.revision || (!isCredentials && !savedFields.length)) return
     const listing = 'action' in intent
     const selection = 'selection' in intent ? intent.selection : undefined
-    if (selection && (selection.length === 0 || selection.length > maxSelection)) return
+    if (selection && (selection.length === 0 || selection.length > maxCredentialSelection)) return
     const controller = new AbortController()
     active.current = { controller, scope, applying: Boolean(confirmation) }
     setPending({ ...target, phase: listing ? 'listingCredentials' : confirmation ? 'applying' : 'previewing' })
@@ -388,7 +375,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         h('h4', { id: `${prefix}-credential-picker`, tabIndex: -1, ref: pickerHeading },
           t(picker.direction === 'push' ? 'credentialsPush' : 'credentialsPull')),
         h('p', { className: `${prefix}__hint` }, t('credentialsSelectionHint')),
-        h(SelectionTree, { t, entries: credentialNodes, selection: picker.selection, limit: maxSelection, disabled,
+        h(SelectionTree, { t, entries: credentialNodes, selection: picker.selection, limit: maxCredentialSelection, disabled,
           labelledBy: `${prefix}-credential-picker`, onChange: selection => setPicker({ ...picker, selection }),
         }),
         h('div', { className: `${prefix}__actions` },
@@ -459,15 +446,15 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         h('section', { className: `${prefix}__preview`, 'aria-labelledby': `${prefix}-settings-fields` },
           h('h4', { id: `${prefix}-settings-fields` }, t('settingsSelection')),
           h('p', { className: `${prefix}__hint` }, t('settingsSelectionHint')),
-          settingsList.status === 'loading' && h('p', { role: 'status' }, t('settingsListLoading')),
-          settingsList.status === 'error' && h('div', { className: `${prefix}__actions` },
+          settingsListLoading && h('p', { role: 'status' }, t('settingsListLoading')),
+          !settingsView && !settingsListLoading && h('div', { className: `${prefix}__actions` },
             h('p', { role: 'alert' }, t('settingsListFailed')),
             h(Button, { type: 'button', size: 'sm', variant: 'outline',
-              onClick: () => setSettingsListAttempt(attempt => attempt + 1),
+              onClick: () => { void settingsMirror.ensure() },
             }, t('retry')),
           ),
-          settingsList.status === 'ready' && (settingNodes.length
-            ? h(SelectionTree, { t, entries: settingNodes, selection: fields, limit: maxSelection,
+          settingsView && (settingNodes.length
+            ? h(SelectionTree, { t, entries: settingNodes, selection: fields,
               disabled: fieldDisabled, labelledBy: `${prefix}-settings-fields`, onChange: next => edit('fields', next),
             })
             : h('p', { role: 'status' }, t('settingsListEmpty'))),
@@ -478,7 +465,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           address && readOnly && h('span', { className: `${prefix}__hint` }, t('readOnly')),
           dirty && !addressStatus?.error && h('span', { className: `${prefix}__hint` }, t('dirtyAddress')),
         ),
-        addressBusy === 'loadingAddress' && h('p', { role: 'status' }, t('loadingAddress')),
         addressStatus && h('p', {
           role: addressStatus.error ? 'alert' : 'status',
           className: addressStatus.error ? `${prefix}__error` : undefined,

@@ -10,7 +10,8 @@ import { SyncError } from './error.ts'
 import { createCredentialSync, listCredentialEntries } from './credential-sync.ts'
 import { registerSyncRoute } from './web.ts'
 import { encryptionKey } from './snapshot.ts'
-import { createSync, listSettingEntries } from './sync.ts'
+import { listSettingEntries } from './settings-fields.ts'
+import { createSync } from './sync.ts'
 import type { ManualSyncInput, ManualSyncResult, SyncChannel, SyncInput } from './sync.ts'
 import { snapshotUrl, webdav } from './webdav.ts'
 
@@ -147,7 +148,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       if (!config.sync.auto.get()) return '自动同步已关闭。'
       return autoStatus?.target === autoTarget() ? autoStatus.summary : '等待第一次自动检查。'
     }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true),
-    () => ({ entries: listSettingEntries(ctx.settings) })), 'settings sync web route')
+    () => ({ entries: listSettingEntries(ctx.settings.describe({ redactSecrets: true })) })), 'settings sync web route')
   })
   ctx.effect(() => {
     const timer = setInterval(async () => {

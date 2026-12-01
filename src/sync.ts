@@ -1,7 +1,9 @@
 import { SyncError } from './error.ts'
 import { createHmac, randomBytes } from 'node:crypto'
-import { decodeSnapshot, encodeSnapshot, fieldSelector, scalar, validateFields } from './snapshot.ts'
+import { decodeSnapshot, encodeSnapshot, validateFields } from './snapshot.ts'
 import type { SnapshotKey, SnapshotValue } from './snapshot.ts'
+import { isSecretField, scalar } from './settings-fields.ts'
+import type { fieldSelector, SettingsFieldSource } from './settings-fields.ts'
 import { requireFileVersion } from './webdav.ts'
 import type { RemoteSnapshot, SnapshotTransport } from './webdav.ts'
 
@@ -11,11 +13,8 @@ type SnapshotEntries = Map<string, SnapshotValue>
 type Baseline = Map<string, SnapshotValue | undefined>
 type ActivityCheck = () => void
 
-interface SettingsForm {
-  ns: string
-  value: unknown
+interface SettingsForm extends SettingsFieldSource {
   revision: number
-  secrets?: readonly { path: readonly string[] }[]
 }
 
 export interface SettingsAccess {
@@ -72,34 +71,12 @@ function currentFields(settings: SettingsAccess, fields: readonly Field[]): Curr
   return fields.map(field => {
     if (field.namespace === 'settings-sync') throw new SyncError('同步插件自身的设置不能加入同步范围。')
     const form = forms.get(field.namespace)
-    const secret = form?.secrets?.some(({ path }) => path.every((part, i) => field.path[i] === part))
-    const value = secret ? undefined : readScalar(form?.value, field.path)
+    const value = form && !isSecretField(form, field.path) ? readScalar(form.value, field.path) : undefined
     if (!form || value === undefined) {
       throw new SyncError(`字段「${field.selector}」不可同步。请确认插件已启用，并选择已设置的可实时生效字段。`)
     }
     return { ...field, value, revision: form.revision }
   })
-}
-
-export function listSettingEntries(settings: SettingsAccess): string[] {
-  const entries = new Set<string>()
-  for (const form of settings.describe({ redactSecrets: true })) {
-    if (form.ns === 'settings-sync') continue
-    function visit(value: unknown, path: string[]) {
-      if (path.length > 8 || form.secrets?.some(secret => secret.path.every((part, i) => path[i] === part))) return
-      if (path.length && scalar(value)) {
-        const selector = `${form.ns}:${path.join('.')}`
-        try {
-          const parsed = fieldSelector(selector)
-          if (parsed.namespace === form.ns && parsed.path.length === path.length) entries.add(selector)
-        } catch { /* The key cannot be represented as a sync selector. */ }
-      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
-        for (const [key, child] of Object.entries(value)) visit(child, [...path, key])
-      }
-    }
-    visit(form.value, [])
-  }
-  return [...entries].sort()
 }
 
 async function applyFields(settings: SettingsAccess, changed: readonly CurrentField[], saved: SnapshotEntries,

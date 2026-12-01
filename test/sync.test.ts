@@ -3,28 +3,78 @@ import { createServer } from 'node:http'
 import test from 'node:test'
 import { decodeSnapshot, encodeSnapshot, validateFields } from '../src/snapshot.ts'
 import type { SnapshotValue } from '../src/snapshot.ts'
+import { listSettingEntries } from '../src/settings-fields.ts'
 import type { SettingsAccess } from '../src/sync.ts'
 import type { SnapshotTransport } from '../src/webdav.ts'
-import { createSync, listSettingEntries } from '../src/sync.ts'
+import { createSync } from '../src/sync.ts'
 import { snapshotUrl, webdav } from '../src/webdav.ts'
 
 const key = Buffer.alloc(32, 1)
 const field = 'agent-loop:maxParallelToolCalls'
 
 test('settings picker lists only representable, nonsecret leaves and no values', () => {
-  const entries = listSettingEntries({
-    describe(options) {
-      assert.deepEqual(options, { redactSecrets: true })
-      return [
-        { ns: 'settings-sync', revision: 1, value: { auto: true } },
-        { ns: 'example', revision: 2, value: { options: { count: 3, label: 'sample text' },
-          token: 'fake', nested: { password: 'fake' }, paths: ['fake'], 'invalid.key': true },
-        secrets: [{ path: ['token'] }, { path: ['nested'] }] },
-      ]
+  const entries = listSettingEntries([
+    { ns: 'settings-sync', value: { auto: true } },
+    {
+      ns: 'example',
+      value: { options: { count: 3, label: 'sample text', fits: '界'.repeat(1365) + 'x', tooLong: '界'.repeat(1366) },
+        token: 'fake', nested: { password: 'fake' }, paths: ['fake'], 'invalid.key': true },
+      secrets: [{ path: ['token'] }, { path: ['nested'] }],
     },
-    mutate: async () => assert.fail('listing must not write'),
+  ])
+  assert.deepEqual(entries, ['example:options.count', 'example:options.fits', 'example:options.label'])
+})
+
+test('syncs more than 128 ordinary fields and still enforces the snapshot byte limit', async () => {
+  const values = Object.fromEntries(Array.from({ length: 160 }, (_, i) => [`option${i}`, i]))
+  const forms = [{ ns: 'example', revision: 0, value: values }]
+  const fields = listSettingEntries(forms)
+  const sync = createSync({
+    describe: () => forms, mutate: async () => assert.fail('upload does not modify local settings'),
   })
-  assert.deepEqual(entries, ['example:options.count', 'example:options.label'])
+  let uploaded: Buffer | undefined
+  const transport: SnapshotTransport = {
+    read: async () => null,
+    write: async bytes => { uploaded = bytes },
+  }
+  const args = { direction: 'push' as const, url: 'https://example.test/settings.bin', key, fields, transport }
+  const preview = await sync(args)
+  assert.equal(preview.changed.length, 160)
+  assert.equal(uploaded, undefined)
+  assert.ok(preview.confirmation)
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual(result.applied, fields)
+  assert.ok(uploaded)
+  const bytes = uploaded
+  assert.deepEqual([...decodeSnapshot(bytes, key).keys()], fields)
+
+  const downloaded = Object.fromEntries(Object.keys(values).map(name => [name, -1]))
+  const restore = createSync({
+    describe: () => [{ ns: 'example', revision: 0, value: downloaded }],
+    async mutate(ns, ops, expectedRevision) {
+      assert.equal(ns, 'example')
+      assert.equal(expectedRevision, 0)
+      assert.equal(ops.length, 160)
+      for (const { path, value } of ops) downloaded[path[0]] = Number(value)
+    },
+  })
+  const downloadArgs = {
+    ...args, direction: 'pull' as const,
+    transport: {
+      read: async () => ({ bytes, etag: '"version"' }),
+      write: async () => assert.fail('download does not modify the snapshot'),
+    },
+  }
+  const downloadPreview = await restore(downloadArgs)
+  assert.deepEqual(downloadPreview.changed, fields)
+  assert.ok(downloadPreview.confirmation)
+  assert.equal(downloaded.option0, -1)
+  const downloadResult = await restore({ ...downloadArgs, confirmation: downloadPreview.confirmation })
+  assert.deepEqual(downloadResult.applied, fields)
+  assert.deepEqual(downloaded, values)
+
+  const oversized = new Map(fields.slice(0, 64).map(field => [field, 'a'.repeat(4096)]))
+  assert.throws(() => encodeSnapshot(oversized, key), /超过 256 KiB/)
 })
 
 test('accepts both a WebDAV directory and an existing sync file', () => {
