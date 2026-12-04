@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, InputHTMLAttributes, MouseEvent } from 'react'
-import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Input, Pill, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { idSegments } from '../local-only.ts'
 import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './host.ts'
 import type { Translate } from './locales.ts'
@@ -12,12 +12,12 @@ type Direction = 'push' | 'pull'
 type Scope = 'settings' | 'credentials'
 type SyncTarget = { scope: Scope; direction: Direction }
 type CredentialTarget = { scope: 'credentials'; direction: Direction }
-type ListRequest = CredentialTarget & { action: 'list' }
+type ListRequest = CredentialTarget & { action: 'list'; refresh?: boolean }
 type PreviewRequest = { scope: 'settings'; direction: Direction } | (CredentialTarget & { selection: string[] })
 type Pending = SyncTarget & { phase: 'applying' | 'previewing' | 'listingCredentials' }
 type Preview = PreviewRequest & { summary: string; confirmation: string }
-type CredentialPicker = CredentialTarget & { entries: string[]; selection: string[] }
-type Feedback = SyncTarget & { error: boolean; text: string }
+type CredentialPicker = CredentialTarget & { entries?: string[]; selection: string[] }
+type Feedback = SyncTarget & { error: boolean; text: string; retry?: 'list' | 'preview' | 'verifyWrite' }
 type AddressStatus = { error: boolean; message?: string }
 type DraftFields = { url: string; username: string; auto: boolean; localOnly: string[] }
 type Draft = DraftFields & { revision: number | undefined }
@@ -58,6 +58,13 @@ function credentialNodes(entries: readonly string[], t: Translate): TreeEntry[] 
     const scope = separator === -1 ? t('credentialUnscoped') : key.slice(0, separator)
     return { id, path: [t('credentialRecords'), scope, separator === -1 ? key : key.slice(separator + 1)] }
   })
+}
+
+function credentialPreviewSummary(counts: unknown, direction: Direction, t: Translate) {
+  if (!isObject(counts) || typeof counts.added !== 'number' || typeof counts.replaced !== 'number') return undefined
+  const summary = t(direction === 'push' ? 'credentialChangesPush' : 'credentialChangesPull')
+    .replace('{added}', String(counts.added)).replace('{replaced}', String(counts.replaced))
+  return counts.replaced > 0 ? `${summary}\n${t('credentialOverwriteHint')}` : summary
 }
 
 function scopeNodes(entries: readonly string[]): TreeEntry[] {
@@ -110,13 +117,14 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const rulesChanged = !sameChoices(localOnly, savedLocalOnly)
   const dirty = accountChanged || auto !== (address?.auto ?? false) || rulesChanged || password !== '' || syncKey !== ''
   const nodes = useMemo(() => scopeNodes(entries ?? []), [entries])
-  const picks = useMemo(() => credentialNodes(picker?.entries ?? [], t), [picker?.entries, t])
+  const pickerEntries = picker?.entries
+  const picks = useMemo(() => credentialNodes(pickerEntries ?? [], t), [pickerEntries, t])
   const [autoStatus, setAutoStatus] = useState('')
   const addressBusy = saving || snapshot?.status === 'loading'
   const active = useRef<{ controller: AbortController; scope: Scope; applying: boolean } | null>(null)
   const previewButton = useRef<HTMLButtonElement>(null)
   const previewHeading = useRef<HTMLHeadingElement>(null)
-  const pickerHeading = useRef<HTMLHeadingElement>(null)
+  const pickerPanel = useRef<HTMLDivElement>(null)
   const feedbackElement = useRef<HTMLParagraphElement>(null)
   const mounted = useRef(false)
 
@@ -274,10 +282,10 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   useEffect(() => {
     if (!pending && document.activeElement === document.body) {
       if (preview) previewHeading.current?.focus()
-      else if (picker) pickerHeading.current?.focus()
       else if (feedback) feedbackElement.current?.focus()
+      else if (pickerEntries?.length) pickerPanel.current?.focus()
     }
-  }, [pending, preview, picker, feedback])
+  }, [pending, preview, pickerEntries, feedback])
 
   async function request(intent: ListRequest | PreviewRequest | Preview) {
     if (active.current || addressBusy || dirty || !address?.url) return
@@ -288,19 +296,22 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     const isCredentials = scope === 'credentials'
     if (configForm?.getSnapshot().revision !== snapshot?.revision) return
     const listing = 'action' in intent
+    const refreshing = listing && intent.refresh && picker?.direction === direction
     const selection = 'selection' in intent ? intent.selection : undefined
+    const verifyingWrite = isCredentials && !listing && (Boolean(confirmation) || feedback?.retry === 'verifyWrite')
     if (selection && (selection.length === 0 || selection.length > maxCredentialSelection)) return
     const controller = new AbortController()
     active.current = { controller, scope, applying: Boolean(confirmation) }
     setPending({ ...target, phase: listing ? 'listingCredentials' : confirmation ? 'applying' : 'previewing' })
     setFeedback(null)
-    setPreview(null)
-    setPicker(null)
+    if (!isCredentials || !confirmation) setPreview(null)
+    if (listing && !refreshing) setPicker({ scope: 'credentials', direction, selection: [] })
+    else if (!isCredentials) setPicker(null)
     try {
       const response = await fetch(endpoint, {
         method: 'POST', credentials: 'same-origin', signal: controller.signal,
         headers: { 'content-type': 'application/json', 'x-dsh-settings-sync': '1' },
-        body: JSON.stringify(listing ? intent : { ...target, selection, confirmation }),
+        body: JSON.stringify(listing ? { ...target, action: 'list' } : { ...target, selection, confirmation }),
       })
       const result: unknown = await response.json()
       if (!mounted.current || controller.signal.aborted) return
@@ -309,33 +320,43 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         if (!response.ok || !Array.isArray(entries) || !entries.every(entry =>
           typeof entry === 'string' && (entry.startsWith('ref:') || entry.startsWith('record:')),
         )) throw new Error('Invalid credential list')
-        if (entries.length) setPicker({ scope: 'credentials', direction, entries: [...new Set<string>(entries)], selection: [] })
-        else setFeedback({ ...target, error: false, text: t('credentialsListEmpty') })
+        const listed = new Set<string>(entries)
+        const retained = refreshing ? picker.selection.filter(id => listed.has(id)) : []
+        const removed = refreshing ? picker.selection.length - retained.length : 0
+        setPicker({ scope: 'credentials', direction, entries: [...listed], selection: retained })
+        if (!listed.size) setFeedback({ ...target, error: false, text: t(direction === 'push' ? 'credentialsLocalEmpty' : 'credentialsRemoteEmpty') })
+        else if (removed) setFeedback({ ...target, error: false, text: t('credentialSelectionRemoved').replace('{count}', String(removed)) })
       } else if (!response.ok) {
-        // 凭据同步的错误一律用固定文案；成功响应里只有摘要和计数。
-        setFeedback({ ...target, error: true, text: isCredentials
-          ? t('credentialsRequestFailed')
-          : isObject(result) && typeof result.error === 'string' ? result.error : t('requestFailed') })
+        // 凭据同步只使用固定提示，避免把宿主错误的内容展示在页面上。
+        if (isCredentials) throw new Error('Credential request failed')
+        const text = isObject(result) && typeof result.error === 'string' ? result.error : t('requestFailed')
+        setFeedback({ ...target, error: true, text })
       } else {
         if (!isObject(result) || typeof result.summary !== 'string') throw new Error('Invalid sync response')
         const { summary } = result
         if (typeof result.confirmation === 'string' && result.confirmation) {
-          setPreview({ ...intent, confirmation: result.confirmation, summary })
+          const counts = isCredentials ? credentialPreviewSummary(result.credentialCounts, direction, t) : undefined
+          setPreview({ ...intent, confirmation: result.confirmation, summary: counts ?? summary })
         } else if (confirmation) {
           if (!Array.isArray(result.applied) || !Array.isArray(result.changed)) throw new Error('Invalid sync result')
+          setPreview(null)
+          if (isCredentials) setPicker(null)
           setFeedback({ ...target, error: result.applied.length < result.changed.length, text: summary })
           if (mounted.current) { setEntries(undefined); setValues({}); setStaleRules([]) }
           setEntriesAttempt(value => value + 1)
         } else {
-          setFeedback({ ...target, error: false, text: summary })
+          const noChanges = isCredentials && Array.isArray(result.changed) && result.changed.length === 0
+          setFeedback({ ...target, error: false, text: noChanges ? t('credentialsNoChanges') : summary })
         }
       }
     } catch {
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted || !mounted.current) return
       const message = isCredentials
-        ? t(listing ? 'credentialsListFailed' : confirmation ? 'credentialsOutcomeUnknown' : 'credentialsRequestFailed')
+        ? t(listing ? 'credentialsListFailed' : verifyingWrite ? 'credentialsOutcomeUnknown' : 'credentialsPreviewFailed')
         : t(confirmation ? 'outcomeUnknown' : 'requestFailed')
-      if (mounted.current) setFeedback({ ...target, error: true, text: message })
+      setPreview(null)
+      const retry: Feedback['retry'] = isCredentials ? (listing ? 'list' : verifyingWrite ? 'verifyWrite' : 'preview') : undefined
+      setFeedback({ ...target, error: true, text: message, ...(retry && { retry }) })
     } finally {
       active.current = null
       if (mounted.current) setPending(null)
@@ -353,6 +374,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   function cancel() {
     setPreview(null)
     setPicker(null)
+    setFeedback(null)
     previewButton.current?.focus()
   }
 
@@ -366,54 +388,123 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     return info ? { configured: info.configured, label: t(info.configured ? 'configured' : 'notConfigured') } : undefined
   }
 
-  function syncActions(scope: Scope) {
-    const isCredentials = scope === 'credentials'
+  const syncDisabled = !address?.url || dirty || Boolean(addressBusy || pending)
+  const actionButton = { type: 'button', variant: 'outline', size: 'sm' } as const
+
+  function syncProgress(scope: Scope) {
+    return pending?.scope === scope && h('div', { role: 'status' },
+      h('p', null, t(pending.phase)), h('progress', { 'aria-label': t(pending.phase) }),
+    )
+  }
+
+  function syncFeedback(status: Feedback) {
+    return h('p', {
+      ref: feedbackElement, tabIndex: -1,
+      className: `${prefix}__summary` + (status.error ? ` ${prefix}__error` : ''),
+      role: status.error ? 'alert' : 'status',
+    }, status.text)
+  }
+
+  function settingsActions() {
+    const scope = 'settings'
     const heading = `${prefix}-${scope}-actions`
-    const disabled = !address?.url || dirty || Boolean(addressBusy || pending)
-    const button = { type: 'button', variant: 'outline', size: 'sm' } as const
-    return h('section', { key: scope, className: `${prefix}__group`, 'aria-labelledby': heading },
-      h('h3', { id: heading }, t(isCredentials ? 'credentialsOperations' : 'operations')),
-      h('p', { className: `${prefix}__hint` }, t(isCredentials ? 'credentialsIntroduction' : 'introduction')),
-      !isCredentials && address?.auto && autoStatus && h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus),
+    return h('section', { className: `${prefix}__group`, 'aria-labelledby': heading },
+      h('h3', { id: heading }, t('operations')),
+      h('p', { className: `${prefix}__hint` }, t('introduction')),
+      address?.auto && autoStatus && h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus),
       h('div', { className: `${prefix}__actions` },
-        h(Button, { ...button, disabled,
-          onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, { scope, direction: 'push' }),
-        }, t(isCredentials ? 'credentialsPush' : 'push')),
-        h(Button, { ...button, disabled,
-          onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, { scope, direction: 'pull' }),
-        }, t(isCredentials ? 'credentialsPull' : 'pull')),
+        ...(['push', 'pull'] as const).map(direction => h(Button, { ...actionButton, key: direction, disabled: syncDisabled,
+          onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, { scope, direction }),
+        }, t(direction))),
       ),
-      pending?.scope === scope && h('div', { role: 'status' },
-        h('p', null, t(pending.phase)), h('progress', { 'aria-label': t(pending.phase) }),
-      ),
-      isCredentials && picker && h('div', { className: `${prefix}__preview` },
-        h('h4', { id: `${prefix}-credential-picker`, tabIndex: -1, ref: pickerHeading },
-          t(picker.direction === 'push' ? 'credentialsPush' : 'credentialsPull')),
-        h('p', { className: `${prefix}__hint` }, t('credentialsSelectionHint')),
-        h(SelectionTree, { kind: 'credentials', t, entries: picks, selection: picker.selection, limit: maxCredentialSelection, disabled,
-          labelledBy: `${prefix}-credential-picker`, onChange: selection => setPicker({ ...picker, selection }),
-        }),
-        h('div', { className: `${prefix}__actions` },
-          h(Button, { ...button, onClick: cancel }, t('cancel')),
-          h(Button, { ...button, disabled: disabled || !picker.selection.length,
-            onClick: () => void request({ scope: picker.scope, direction: picker.direction, selection: picker.selection }),
-          }, t(picker.direction === 'push' ? 'previewCredentialPush' : 'previewCredentialPull')),
-        ),
-      ),
+      syncProgress(scope),
       preview?.scope === scope && h('div', { className: `${prefix}__preview` },
         h('h4', { tabIndex: -1, ref: previewHeading }, t('preview')),
         h('p', { className: `${prefix}__summary`, role: 'status' }, preview.summary),
         h('div', { className: `${prefix}__actions` },
-          h(Button, { ...button, onClick: cancel }, t('cancel')),
-          h(Button, { ...button, disabled, onClick: () => void request(preview) },
+          h(Button, { ...actionButton, onClick: cancel }, t('cancel')),
+          h(Button, { ...actionButton, disabled: syncDisabled, onClick: () => void request(preview) },
             t(preview.direction === 'push' ? 'applyPush' : 'applyPull')),
         ),
       ),
-      feedback?.scope === scope && h('p', {
-        ref: feedbackElement, tabIndex: -1,
-        className: `${prefix}__summary` + (feedback.error ? ` ${prefix}__error` : ''),
-        role: feedback.error ? 'alert' : 'status',
-      }, feedback.text),
+      feedback?.scope === scope && syncFeedback(feedback),
+    )
+  }
+
+  function credentialActions() {
+    const scope = 'credentials'
+    const heading = `${prefix}-${scope}-actions`
+    const shownPreview = preview?.scope === scope ? preview : null
+    const status = feedback?.scope === scope ? feedback : null
+    const verifyingWrite = status?.retry === 'verifyWrite'
+    const selectedDirection = picker?.direction ?? status?.direction
+    const pickedCount = picker?.selection.length ?? 0
+    const target = shownPreview?.direction === 'push' ? 'Upload' : 'Download'
+    const directionId = (direction: Direction) => `${prefix}-credential-${direction}`
+    return h('section', { className: `${prefix}__group`, 'aria-labelledby': heading },
+      h('h3', { id: heading }, t('credentialsOperations')),
+      h('p', { className: `${prefix}__hint` }, t('credentialsIntroduction')),
+      h('div', { className: `${prefix}__preview` },
+        h('div', { className: `${prefix}__actions`, role: 'group', 'aria-label': t('credentialDirection') },
+          ...(['push', 'pull'] as const).map(direction => h(Pill, {
+            id: directionId(direction), key: direction, active: selectedDirection === direction,
+            'aria-pressed': selectedDirection === direction, disabled: syncDisabled,
+            onClick: (event: MouseEvent<HTMLButtonElement>) => {
+              if (direction !== selectedDirection || !picker?.entries?.length) start(event, { scope, direction })
+            },
+          }, t(direction === 'push' ? 'credentialsPush' : 'credentialsPull'))),
+        ),
+        !address?.url && h('p', { className: `${prefix}__hint` }, t('credentialsNeedsAddress')),
+        address?.url && dirty && h('p', { className: `${prefix}__hint` }, t('dirtyAddress')),
+        syncProgress(scope),
+        status && syncFeedback(status),
+        status?.retry === 'list' && h('div', { className: `${prefix}__actions` },
+          h(Button, { ...actionButton, disabled: syncDisabled,
+            onClick: () => void request({ scope, direction: status.direction, action: 'list', refresh: true }),
+          }, t('retry')),
+        ),
+        verifyingWrite && picker && pickedCount > 0 && h('div', { className: `${prefix}__actions` },
+          h(Button, { ...actionButton, disabled: syncDisabled, onClick: cancel }, t('cancel')),
+          h(Button, { ...actionButton, variant: 'primary', disabled: syncDisabled,
+            onClick: () => void request({ scope, direction: picker.direction, selection: picker.selection }),
+          }, t('previewCredentialsAgain')),
+        ),
+        picker?.entries?.length ? h('div', {
+          className: `${prefix}__credential-picker`, ref: pickerPanel, tabIndex: -1, hidden: Boolean(shownPreview || verifyingWrite),
+          role: 'group', 'aria-label': t('credentialSelection'),
+        },
+          h(SelectionTree, { key: picker.direction, kind: 'credentials', t, entries: picks, selection: picker.selection,
+            limit: maxCredentialSelection, disabled: syncDisabled, labelledBy: directionId(picker.direction),
+            onChange: selection => {
+              setPicker({ ...picker, selection })
+              setFeedback(null)
+            },
+          }),
+          h('div', { className: `${prefix}__actions` },
+            h('p', { className: `${prefix}__note`, role: 'status' }, t('treeSelectedLimited')
+              .replace('{count}', String(pickedCount)).replace('{limit}', String(maxCredentialSelection))),
+            h(Button, { ...actionButton, disabled: syncDisabled, onClick: cancel }, t('cancel')),
+            status?.retry === 'preview' && h(Button, { ...actionButton, disabled: syncDisabled,
+              onClick: () => void request({ scope, direction: picker.direction, action: 'list', refresh: true }),
+            }, t('credentialReloadList')),
+            h(Button, { ...actionButton, variant: 'primary', disabled: syncDisabled || !pickedCount,
+              onClick: () => void request({ scope, direction: picker.direction, selection: picker.selection }),
+            }, t(status?.retry === 'preview' ? 'previewCredentialsAgain' : picker.direction === 'push' ? 'previewCredentialPush' : 'previewCredentialPull')),
+          ),
+          !pickedCount && h('p', { className: `${prefix}__hint` }, t('credentialPickOne')),
+          pickedCount === maxCredentialSelection && h('p', { className: `${prefix}__hint` }, t('credentialLimitReached')),
+        ) : null,
+        shownPreview && h('div', { className: `${prefix}__credential-picker` },
+          h('h4', { tabIndex: -1, ref: previewHeading }, t(`credentialReview${target}`)),
+          h('p', { className: `${prefix}__summary`, role: 'status' }, shownPreview.summary),
+          h('div', { className: `${prefix}__actions` },
+            h(Button, { ...actionButton, disabled: syncDisabled, onClick: () => setPreview(null) }, t('credentialBack')),
+            h(Button, { ...actionButton, variant: 'primary', disabled: syncDisabled,
+              onClick: () => void request(shownPreview),
+            }, t(`credentialConfirm${target}`)),
+          ),
+        ),
+      ),
     )
   }
 
@@ -485,7 +576,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         }, addressStatus.error ? addressStatus.message || t('addressError') : t('saved')),
       ),
     ),
-    syncActions('settings'),
-    syncActions('credentials'),
+    settingsActions(),
+    credentialActions(),
   )
 }

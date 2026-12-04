@@ -87,15 +87,18 @@ to 256 KiB.
 
 ### Credentials sync
 
-In the Credentials sync section, choose upload or download, then expand the source groups and select
-entries for this operation. The list displays names and starts with no entries selected. The preview
-reports how many entries will be added or overwritten. Confirmation writes the selected entries.
+In Manual credential sync, choose Upload to server or Download from server, then select credentials
+from the source. The list shows names and starts with nothing selected. Short lists are expanded to
+show individual entries. A group that exceeds the limit shows how many slots are left. The preview
+shows the destination and how many credentials will be added or overwritten. Use Back to selection to
+adjust your choices. Confirmation writes the selected credentials.
+
 WebDAV stores a separate encrypted file by appending `.credentials.bin` to the settings snapshot
 name. The local WebDAV password and encryption key stay on the device. Automatic sync covers
-configuration only and never touches credentials.
+configuration only.
 
-- Entries are written as `ref:NAME` (credential reference) or `record:scope/id` (credential record).
-  The preview shows counts and names, never values.
+- The host identifies entries as `ref:NAME` (credential reference) or `record:scope/id`
+  (credential record).
 - A download merges per entry and keeps entries that exist only on the target. The local WebDAV
   password and sync encryption key cannot be selected.
 - WebDAV must support conditional `PUT` requests; updating an existing file also needs a strong

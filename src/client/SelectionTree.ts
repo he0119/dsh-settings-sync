@@ -83,6 +83,70 @@ function GroupRow({ t, label, open, toggle, total, note, checked, mixed, disable
   )
 }
 
+interface CredentialGroupRowProps {
+  t: Translate
+  label: string
+  open: boolean
+  toggle: () => void
+  total: number
+  selected: number
+  remaining: number
+  disabled: boolean
+  onSelect: () => void
+  onClear: () => void
+  children: ReactNode
+}
+
+function CredentialGroupRow({ t, label, open, toggle, total, selected, remaining, disabled, onSelect, onClear, children }: CredentialGroupRowProps) {
+  const disclosure = useRef<HTMLButtonElement>(null)
+  const branchId = useId()
+  const labelId = `${branchId}-label`
+  const countId = `${branchId}-count`
+  const noteId = `${branchId}-limit`
+  const [rejected, setRejected] = useState(false)
+  const disclosureLabel = t(open ? 'treeCollapse' : 'treeExpand').replace('{group}', () => label)
+  const count = t('credentialGroupCount').replace('{count}', String(selected)).replace('{total}', String(total))
+  const exceedsLimit = total - selected > remaining
+  let note = ''
+  if (rejected && exceedsLimit) {
+    note = remaining === 0
+      ? t('credentialLimitReached')
+      : t('credentialGroupLimit').replace('{remaining}', String(remaining))
+  }
+
+  return h('li', null,
+    h('div', { className: `${prefix}__tree-row ${prefix}__tree-credential-row` },
+      h(Button, { type: 'button', size: 'sm', variant: 'ghost', onClick: toggle,
+        ref: disclosure,
+        'aria-label': disclosureLabel, 'aria-expanded': open, 'aria-controls': branchId, 'aria-describedby': countId,
+        className: `${prefix}__tree-credential-disclosure`,
+      }, h('span', { 'aria-hidden': true }, open ? '▾' : '▸'), h('span', { id: labelId }, label)),
+      h('span', { id: countId, className: `${prefix}__note` }, count),
+      open && total > 1 && h('div', { className: `${prefix}__actions`, role: 'group', 'aria-labelledby': labelId },
+        h(Button, { type: 'button', size: 'sm', variant: 'outline', disabled: disabled || selected === total,
+          'aria-describedby': note ? noteId : undefined,
+          onClick: () => {
+            setRejected(exceedsLimit)
+            if (!exceedsLimit) {
+              disclosure.current?.focus()
+              onSelect()
+            }
+          },
+        }, t('credentialSelectGroup')),
+        h(Button, { type: 'button', size: 'sm', variant: 'outline', disabled: disabled || selected === 0,
+          onClick: () => {
+            setRejected(false)
+            disclosure.current?.focus()
+            onClear()
+          },
+        }, t('credentialClearGroup')),
+      ),
+    ),
+    open && h('div', { id: noteId, className: `${prefix}__note ${prefix}__tree-credential-limit`, role: 'status' }, note),
+    h('ul', { id: branchId, className: `${prefix}__tree-branch`, hidden: !open }, open && children),
+  )
+}
+
 interface TreeBaseProps {
   t: Translate
   entries: readonly TreeEntry[]
@@ -112,7 +176,8 @@ export type SelectionTreeProps = LocalOnlyTreeProps | CredentialTreeProps
 export function SelectionTree(props: SelectionTreeProps) {
   const { t, entries, disabled, labelledBy } = props
   const root = useMemo(() => makeGroups(entries), [entries])
-  const [expanded, setExpanded] = useState(() => new Set<string>())
+  const [expansion, setExpansion] = useState(() => new Map<string, boolean>())
+  const shortCredentialList = props.kind === 'credentials' && entries.length <= 8
   const state = useMemo(() => props.kind === 'localOnly' ? localOnlyState(props.rules) : undefined,
     [props.kind, props.kind === 'localOnly' ? props.rules : undefined])
   const picked = new Set(props.kind === 'credentials' ? props.selection : [])
@@ -120,9 +185,10 @@ export function SelectionTree(props: SelectionTreeProps) {
   const stale = props.kind === 'localOnly' ? props.stale ?? [] : []
 
   function toggle(path: string) {
-    setExpanded(current => {
-      const next = new Set(current)
-      if (!next.delete(path)) next.add(path)
+    setExpansion(current => {
+      const open = current.get(path) ?? shortCredentialList
+      const next = new Map(current)
+      next.set(path, !open)
       return next
     })
   }
@@ -132,30 +198,20 @@ export function SelectionTree(props: SelectionTreeProps) {
       props.onChange(toggleLocalOnly(props.rules, id, checked))
       return
     }
-    if (checked) props.onChange([...props.selection, id].slice(0, props.limit))
-    else props.onChange(props.selection.filter(entry => entry !== id))
-  }
-
-  function changeGroup(ids: readonly string[], checked: boolean) {
-    if (props.kind !== 'credentials') return
     if (!checked) {
-      const removed = new Set(ids)
-      props.onChange(props.selection.filter(id => !removed.has(id)))
-      return
+      props.onChange(props.selection.filter(entry => entry !== id))
+    } else if (remaining > 0 && !picked.has(id)) {
+      props.onChange([...props.selection, id])
     }
-    const next = [...props.selection]
-    for (const id of ids) {
-      if (next.length >= props.limit) break
-      if (!next.includes(id)) next.push(id)
-    }
-    props.onChange(next)
   }
 
   function renderNodes(nodes: ReadonlyMap<string, Node>, parents: string[]): ReactNode {
     return Array.from(nodes, ([key, node]) => {
       if ('id' in node) {
         const excluded = state?.isLocalOnly(node.id) ?? false
-        const title = excluded ? `${t('localOnlyBadge')}：${state?.reasonFor(node.id) ?? node.id}` : node.id
+        const title = props.kind === 'localOnly'
+          ? (excluded ? `${t('localOnlyBadge')}：${state?.reasonFor(node.id) ?? node.id}` : node.id)
+          : undefined
         const checked = props.kind === 'credentials' ? picked.has(node.id) : !excluded
         const value = props.kind === 'localOnly' ? props.values?.[node.id] : undefined
         return h('li', { key, className: `${prefix}__tree-leaf` },
@@ -169,30 +225,38 @@ export function SelectionTree(props: SelectionTreeProps) {
       }
       const path = [...parents, key]
       const pathKey = JSON.stringify(path)
-      const open = expanded.has(pathKey)
+      const open = expansion.get(pathKey) ?? shortCredentialList
+      const group = {
+        key, t, label: node.label, open, total: node.ids.length, disabled,
+        toggle: () => toggle(pathKey), children: open && renderNodes(node.children, path),
+      }
+      if (props.kind === 'credentials') {
+        const added = node.ids.filter(id => !picked.has(id))
+        return h(CredentialGroupRow, { ...group, selected: group.total - added.length, remaining,
+          onSelect: () => props.onChange([...props.selection, ...added]),
+          onClear: () => {
+            const removed = new Set(node.ids)
+            props.onChange(props.selection.filter(id => !removed.has(id)))
+          },
+        })
+      }
       const excluded = node.ids.filter(id => state?.isLocalOnly(id)).length
-      const selected = node.ids.filter(id => picked.has(id)).length
-      const localOnlyMode = props.kind === 'localOnly'
-      const checked = localOnlyMode ? excluded === 0 : selected === node.ids.length
-      const mixed = localOnlyMode ? excluded > 0 && excluded < node.ids.length : selected > 0 && selected < node.ids.length
-      const note = localOnlyMode
-        ? (excluded > 0 ? t('treeGroupLocalOnly').replace('{count}', String(excluded)).replace('{total}', String(node.ids.length)) : '')
+      const note = excluded > 0
+        ? t('treeGroupLocalOnly').replace('{count}', String(excluded)).replace('{total}', String(group.total))
         : ''
-      return h(GroupRow, { key, t, label: node.label, open, toggle: () => toggle(pathKey),
-        total: node.ids.length, note, checked, mixed, disabled,
-        onChange: next => localOnlyMode ? props.onChange(toggleLocalOnly(props.rules, node.groupId, next)) : changeGroup(node.ids, next),
-        children: open && renderNodes(node.children, path),
+      return h(GroupRow, { ...group, note, checked: excluded === 0, mixed: excluded > 0 && excluded < group.total,
+        onChange: next => props.onChange(toggleLocalOnly(props.rules, node.groupId, next)),
       })
     })
   }
 
   const summary = props.kind === 'localOnly'
     ? t('treeSelected').replace('{count}', String(entries.filter(entry => !state?.isLocalOnly(entry.id)).length)).replace('{total}', String(entries.length))
-    : t('treeSelectedLimited').replace('{count}', String(picked.size)).replace('{limit}', String(props.limit))
+    : null
   return h(Fragment, null,
     entries.length > 0 && h('div', { className: `${prefix}__tree` },
       h('ul', { className: `${prefix}__tree-branch`, 'aria-labelledby': labelledBy }, renderNodes(root, [])),
-      h('p', { role: 'status', className: `${prefix}__note` }, summary),
+      summary && h('p', { role: 'status', className: `${prefix}__note` }, summary),
     ),
     stale.length > 0 && h('div', { className: `${prefix}__tree` },
       h('p', { className: `${prefix}__hint` }, t('localOnlyStale')),
