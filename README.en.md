@@ -60,9 +60,10 @@ encryption key.
   click "Confirm upload" or "Confirm download". "Cancel" discards the preview.
 ## What gets synced
 
-Sync scope lists every syncable entry in this device's patch file, expanded by entry and key, and
-all of them sync by default. Unchecking an entry or a key marks it "this device only": it is not
-uploaded and is never overwritten by a download. A group row shows "device-only / total".
+Sync scope lists every syncable entry in this device's patch file together with this device's
+credentials, expanded by entry and key, and all of them sync by default. Unchecking an entry, a key
+or a credential marks it "this device only": it is not uploaded and is never overwritten by a
+download. A group row shows "device-only / total".
 
 Each row shows that item's current value from the patch file on the right: one line, truncated when
 long, with the full text in the tooltip; arrays read "N items: …". It is the value written in the
@@ -87,15 +88,16 @@ to 256 KiB.
 
 ### Credentials sync
 
-In Manual credential sync, choose Upload to server or Download from server, then select credentials
-from the source. The list shows names and starts with nothing selected. Short lists are expanded to
-show individual entries. A group that exceeds the limit shows how many slots are left. The preview
-shows the destination and how many credentials will be added or overwritten. Use Back to selection to
-adjust your choices. Confirmation writes the selected credentials.
+Credentials ride along with a manual configuration sync; you pick them in Sync scope, where they are
+listed by name under a Credentials group, and unchecking one keeps it on this device. Preview upload
+or Preview download lists the configuration entries and the credentials that would change (credentials
+report only how many are added or overwritten), and one confirmation writes both. If either side
+changed before you confirm, preview again.
 
 WebDAV stores a separate encrypted file by appending `.credentials.bin` to the settings snapshot
-name. The local WebDAV password and encryption key stay on the device. Automatic sync covers
-configuration only.
+name. The local WebDAV password, the encryption key and the plugin's own records never sync.
+Automatic sync covers configuration only; when credentials in scope have changed, its result mentions
+how many, and you sync them by hand.
 
 - The host identifies entries as `ref:NAME` (credential reference) or `record:scope/id`
   (credential record).
