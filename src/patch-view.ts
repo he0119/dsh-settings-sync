@@ -164,7 +164,7 @@ export function diffConfig(current: PatchConfig, target: PatchConfig): ConfigCha
   return changes.sort((a, b) => pathKey(a.path) < pathKey(b.path) ? -1 : pathKey(a.path) > pathKey(b.path) ? 1 : 0)
 }
 
-/** 预览里的值描述：文本与数组不打印内容，避免把配置正文带进聊天记录。 */
+/** 预览里的值描述：文本与数组不打印内容，避免把配置正文带出预览界面。 */
 export function displayValue(value: PatchValue | undefined): string {
   if (value === undefined) return '未设置'
   if (Array.isArray(value)) return `列表（${value.length} 项）`

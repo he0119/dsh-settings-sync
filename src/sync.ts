@@ -22,7 +22,7 @@ export interface ManualSyncInput {
 }
 
 export type SyncInput = ManualSyncInput | { direction: 'auto'; confirmation?: string }
-export type SyncChannel = 'tool' | 'web' | 'auto'
+export type SyncChannel = 'web' | 'auto'
 
 export interface ManualSyncResult {
   summary: string
@@ -190,7 +190,7 @@ export function createSync(access: PatchAccess) {
   function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult>
   async function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult> {
     const { direction, confirmation, url, username, transport, key, localOnly = [], filter = identity,
-      signal, channel = 'tool', checkActive } = options
+      signal, channel = 'web', checkActive } = options
     if (!['push', 'pull', 'auto'].includes(direction)) throw new SyncError('请选择上传或下载。')
     if (running) throw new SyncError('上一轮配置同步还在运行。请等它结束后重新预览。')
     running = true

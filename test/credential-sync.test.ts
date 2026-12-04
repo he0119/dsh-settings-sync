@@ -163,7 +163,7 @@ test('the confirmation binds all local bytes, both remote bytes and version, pat
   const alternate = join(directory, 'alternative.yaml')
   await writeFile(alternate, sample, { mode: 0o600 })
   for (const changed of [{ direction: 'pull' as const }, { url: 'https://dav.example.test/elsewhere.bin' },
-    { username: 'alternate-user' }, { channel: 'tool' }, { filename: alternate }, { protectedRefs: ['OTHER_KEY'] },
+    { username: 'alternate-user' }, { channel: 'auto' }, { filename: alternate }, { protectedRefs: ['OTHER_KEY'] },
     { key: Buffer.alloc(32, 80) }, { confirmation: '' }]) {
     await assert.rejects(run({ ...confirm, ...changed }), /请重新预览/)
   }
