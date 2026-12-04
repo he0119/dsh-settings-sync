@@ -1,4 +1,4 @@
-import type { ClientContext, ConfigForm, Credentials, SettingsMirror } from './host.ts'
+import type { ClientContext, ConfigForm, Credentials } from './host.ts'
 import { dictionaries, namespace } from './locales.ts'
 import { SyncPanel } from './SyncPanel.ts'
 
@@ -24,13 +24,10 @@ export function apply(ctx: ClientContext): void {
     setCredentials(scoped.remote.credentials)
     return () => setCredentials(undefined)
   })
-  ctx.inject<{ configForms: { get(id: string): ConfigForm | undefined; describe(): SettingsMirror } }>(['configForms'], scoped => {
+  ctx.inject<{ configForms: { get(id: string): ConfigForm | undefined } }>(['configForms'], scoped => {
     scoped.slots.inject(slot, () => scoped.slots.register({
       name: slot, key: '@he0119/dsh-settings-sync', locale: namespace,
-      inject: () => ({
-        configForm: scoped.configForms.get('settings-sync'), settingsMirror: scoped.configForms.describe(),
-        getCredentials, subscribeCredentials,
-      }),
+      inject: () => ({ configForm: scoped.configForms.get('settings-sync'), getCredentials, subscribeCredentials }),
     }, SyncPanel))
   })
 }

@@ -28,5 +28,6 @@
 ## 现有记录
 
 - [TypeScript 源码与两种插件入口](implemented/architecture/2026-11-29-typescript-build.md)
-- [字段同步与确认](implemented/architecture/2026-11-29-sync-rules.md)
+- [配置同步与确认](implemented/architecture/2026-11-29-sync-rules.md)
+- [按配置补丁同步](implemented/architecture/2026-12-04-profile-patch-sync.md)
 - [凭据文件同步](implemented/architecture/2026-12-01-credentials-sync.md)
