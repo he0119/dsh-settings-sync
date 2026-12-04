@@ -77,6 +77,10 @@ Each row shows that item's current value from the patch file on the right: one l
 long, with the full text in the tooltip; arrays read "N items: …". It is the value written in the
 patch, not the plugin default, and secret paths never appear here.
 
+Rows marked "this device only" stay in the tree, just unchecked; re-checking one key under them puts
+only that key back. Rules that name an entry or key no longer present in this device's patch are
+listed at the end of the tree, and unchecking them removes the rule.
+
 These never sync:
 
 - the plugin's own `settings-sync` entry (URL, username, and scope differ per device);
