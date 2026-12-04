@@ -88,6 +88,8 @@ interface TreeBaseProps {
   entries: readonly TreeEntry[]
   disabled: boolean
   labelledBy: string
+  /** 叶子节点的当前值摘要；没有就不显示。 */
+  values?: Readonly<Record<string, string>>
 }
 
 interface LocalOnlyTreeProps extends TreeBaseProps {
@@ -157,11 +159,15 @@ export function SelectionTree(props: SelectionTreeProps) {
         const excluded = state?.isLocalOnly(node.id) ?? false
         const title = excluded ? `${t('localOnlyBadge')}：${state?.reasonFor(node.id) ?? node.id}` : node.id
         const checked = props.kind === 'credentials' ? picked.has(node.id) : !excluded
-        return h('li', { key, className: `${prefix}__tree-leaf` }, h(Checkbox, {
-          label: node.label, title, checked,
-          disabled: disabled || (props.kind === 'credentials' && !checked && remaining <= 0),
-          onChange: next => changeLeaf(node.id, next),
-        }))
+        const value = props.kind === 'localOnly' ? props.values?.[node.id] : undefined
+        return h('li', { key, className: `${prefix}__tree-leaf` },
+          h(Checkbox, {
+            label: node.label, title, checked,
+            disabled: disabled || (props.kind === 'credentials' && !checked && remaining <= 0),
+            onChange: next => changeLeaf(node.id, next),
+          }),
+          value ? h('span', { className: `${prefix}__value`, title: value }, value) : null,
+        )
       }
       const path = [...parents, key]
       const pathKey = JSON.stringify(path)

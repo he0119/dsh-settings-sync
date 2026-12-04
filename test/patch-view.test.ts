@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  deepEqual, diffConfig, displayValue, flattenConfig, mergeConfig, setPath, splitKey,
+  deepEqual, diffConfig, displayValue, flattenConfig, mergeConfig, previewValue, setPath, splitKey,
   stripExpressions, stripPaths, stripWhere,
 } from '../src/patch-view.ts'
 
@@ -43,4 +43,18 @@ test('previews describe values without printing text bodies', () => {
   assert.equal(displayValue(12), '12')
   assert.equal(displayValue('https://example.test'), '文本值')
   assert.equal(displayValue([1, 2, 3]), '列表（3 项）')
+})
+test('scope rows show a single-line value, truncated but readable', () => {
+  assert.equal(previewValue(true), 'true')
+  assert.equal(previewValue(12), '12')
+  assert.equal(previewValue('system'), 'system')
+  assert.equal(previewValue('line one\nline two'), 'line one line two')
+  assert.equal(previewValue([{ id: 'm1' }, { id: 'm2' }]), '2 项：m1、m2')
+  assert.equal(previewValue(['text', 'image']), '2 项：text、image')
+  assert.equal(previewValue([{ name: 'no id' }]), '[{"name":"no id"}]')
+  assert.equal(previewValue([]), '0 项：')
+  assert.equal(previewValue(undefined), '')
+  const long = previewValue('x'.repeat(400))
+  assert.equal([...long].length, 300)
+  assert.ok(long.endsWith('…'))
 })

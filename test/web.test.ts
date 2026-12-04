@@ -34,7 +34,7 @@ test('web preview requires an authenticated route and only a fresh web confirmat
     assert.equal(direction, 'pull')
     credentialLists++
     return { entries: ['ref:EXAMPLE'] }
-  }, () => ({ entries: ['example:enabled'] }))
+  }, () => ({ entries: ['example:enabled'], values: { 'example:enabled': 'true' } }))
   const { route } = registry
   assert.ok(route)
   assert.equal(route.auth, 'required')
@@ -68,7 +68,7 @@ test('web preview requires an authenticated route and only a fresh web confirmat
   assert.equal(credentialLists, 1)
   const settingsList = await post({ direction: 'push', scope: 'settings', action: 'list' })
   assert.equal(settingsList.status, 200)
-  assert.deepEqual(await settingsList.json(), { entries: ['example:enabled'] })
+  assert.deepEqual(await settingsList.json(), { entries: ['example:enabled'], values: { 'example:enabled': 'true' } })
   assert.equal((await post({ direction: 'pull', scope: 'settings', action: 'list' })).status, 400)
   assert.equal((await post({ direction: 'push', scope: 'credentials', selection: ['ref:EXAMPLE'] })).status, 200)
   assert.equal(credentialPreviews, 1)
