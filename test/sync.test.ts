@@ -186,3 +186,87 @@ test('a pull reports the entries it could not write', async () => {
   assert.deepEqual(result.applied, [])
   assert.match(result.summary, /同步停在「locale」/)
 })
+
+test('手动同步把配置和凭据放在同一次预览里，确认值绑定两边', async () => {
+  const local = { 'ui-theme': { preference: 'dark' } }
+  const { access } = fixture(local)
+  const remote = transport()
+  const credentialWrites: string[] = []
+  const credentials = async ({ confirmation }: { confirmation?: string }) => {
+    const applied = confirmation === undefined ? [] : (credentialWrites.push(confirmation), ['凭据文件'])
+    return { summary: '凭据：新增 1 项，覆盖同名凭据 0 项。', changed: ['凭据文件'], applied, confirmation: 'b'.repeat(64) }
+  }
+  const sync = createSync(access)
+  const args = { direction: 'push' as const, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, credentials }
+
+  const preview = await sync(args)
+  assert.match(preview.summary, /将上传到远端 1 项配置/)
+  assert.match(preview.summary, /凭据：新增 1 项/)
+  assert.match(preview.summary, /请确认后再应用。$/)
+  assert.deepEqual([...preview.changed].sort(), ['ui-theme:preference', '凭据文件'])
+  assert.ok(preview.confirmation)
+  assert.match(preview.confirmation, /^[0-9a-f]{64}$/)
+  assert.equal(remote.state.writes, 0)
+  assert.deepEqual(credentialWrites, [])
+
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual([...result.applied].sort(), ['ui-theme:preference', '凭据文件'])
+  assert.equal(remote.state.writes, 1)
+  assert.deepEqual(credentialWrites, ['b'.repeat(64)])
+})
+
+test('确认值对不上时配置和凭据都不写', async () => {
+  const { access } = fixture({ 'ui-theme': { preference: 'dark' } })
+  const remote = transport()
+  const credentialWrites: string[] = []
+  const credentials = async ({ confirmation }: { confirmation?: string }) => ({
+    summary: '凭据：新增 1 项，覆盖同名凭据 0 项。', changed: ['凭据文件'],
+    applied: confirmation === undefined ? [] : (credentialWrites.push(confirmation), ['凭据文件']),
+    confirmation: 'b'.repeat(64),
+  })
+  const sync = createSync(access)
+  const args = { direction: 'push' as const, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, credentials }
+  await sync(args)
+  await assert.rejects(sync({ ...args, confirmation: 'c'.repeat(64) }), /请重新预览/)
+  assert.equal(remote.state.writes, 0)
+  assert.deepEqual(credentialWrites, [])
+})
+
+test('只有凭据要搬时预览也说清楚，配置这一边保持不动', async () => {
+  const seed = encodeSnapshot(new Map([['ui-theme', { preference: 'dark' }]]), key)
+  const { access } = fixture({ 'ui-theme': { preference: 'dark' } })
+  const remote = transport(seed)
+  const credentials = async () => ({ summary: '凭据：新增 2 项，覆盖同名凭据 0 项。', changed: ['凭据文件'], applied: [],
+    confirmation: 'b'.repeat(64) })
+  const sync = createSync(access)
+  const preview = await sync({ direction: 'push' as const, url: 'https://dav.test/settings.bin', key, access,
+    transport: remote.transport, credentials })
+  assert.match(preview.summary, /没有需要同步的配置/)
+  assert.match(preview.summary, /凭据：新增 2 项/)
+  assert.deepEqual(preview.changed, ['凭据文件'])
+})
+
+test('自动同步不搬凭据，只提示还有几项要手动处理', async () => {
+  const { access } = fixture({ 'ui-theme': { preference: 'dark' } })
+  const remote = transport(encodeSnapshot(new Map([['ui-theme', { preference: 'dark' }]]), key))
+  let credentialCalls = 0
+  const sync = createSync(access)
+  const args = { direction: 'auto' as const, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport,
+    credentials: async () => { credentialCalls += 1; return null },
+    pendingCredentials: async () => ['ref:A_KEY', 'record:testing/api'] }
+  const result = await sync(args)
+  assert.match(result.summary, /自动同步上传 0 项，下载 0 项。另有 2 项凭据有变化，凭据只随手动同步搬运/)
+  assert.match(result.summary, /另有 2 项凭据有变化/)
+  assert.deepEqual(result.credentialsPending, ['ref:A_KEY', 'record:testing/api'])
+  assert.equal(credentialCalls, 0)
+})
+
+test('没有凭据要处理时预览里不出现凭据那一行', async () => {
+  const { access } = fixture({ 'ui-theme': { preference: 'dark' } })
+  const remote = transport()
+  const sync = createSync(access)
+  const preview = await sync({ direction: 'push' as const, url: 'https://dav.test/settings.bin', key, access,
+    transport: remote.transport, credentials: async () => null })
+  assert.doesNotMatch(preview.summary, /凭据/)
+  assert.deepEqual(preview.changed, ['ui-theme:preference'])
+})

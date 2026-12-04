@@ -44,6 +44,12 @@ interface CredentialSyncOptions extends CredentialEntryOptions, ManualSyncInput 
   username?: string
   channel: string
   selection: readonly string[]
+  /** 同步范围里允许上传的凭据名字；省略时只认 selection。 */
+  eligible?: ReadonlySet<string>
+  /** 摘要里怎么写条目；统一同步时会串上配置同步的写法。 */
+  describe?: (counts: { added: number; replaced: number }) => string
+  /** 和配置同步共用的上一轮运行开关，保证一次手动同步只跑一条。 */
+  running?: { current: boolean }
 }
 
 function encryptionKey(key: SnapshotKey) {
@@ -150,6 +156,11 @@ function emptyEntries(): Entries {
   return { refs: new Map(), records: new Map() }
 }
 
+/** 把条目转成网页用的名字：`ref:名字` / `record:记录标识`，并排好序。 */
+export function credentialNames(entries: Entries): string[] {
+  return [...[...entries.refs.keys()].map(name => `ref:${name}`), ...[...entries.records.keys()].map(name => `record:${name}`)].sort()
+}
+
 function eligibleEntries(entries: Entries, protectedRefs: ReadonlySet<string>): Entries {
   return {
     refs: new Map([...entries.refs].filter(([name]) => !protectedRefs.has(name))),
@@ -169,10 +180,20 @@ function normalizeSelection(selection: readonly string[]) {
   return [...unique].sort()
 }
 
-function selectEntries(entries: Entries, selection: readonly string[]): Entries {
+/** 没有外面传入的摘要写法时，单干持用的默认文案。 */
+function defaultDescribe({ added, replaced }: { added: number; replaced: number }) {
+  return `新增 ${added} 项，覆盖同名凭据 ${replaced} 项。`
+}
+
+/**
+ * 按名字挑出要搬的条目。selection 是用户勾选的，eligible 是同步范围允许的；
+ * 给了 eligible 时还按范围过滤一次，范围之外的名字即使没被勾掉也不搬。
+ */
+function selectEntries(entries: Entries, selection: readonly string[], eligible?: ReadonlySet<string>): Entries {
   const names = new Set(selection)
-  const refs = new Map([...entries.refs].filter(([name]) => names.has(`ref:${name}`)))
-  const records = new Map([...entries.records].filter(([name]) => names.has(`record:${name}`)))
+  const allowed = (name: string) => eligible === undefined || eligible.has(name)
+  const refs = new Map([...entries.refs].filter(([key]) => names.has(`ref:${key}`) && allowed(`ref:${key}`)))
+  const records = new Map([...entries.records].filter(([key]) => names.has(`record:${key}`) && allowed(`record:${key}`)))
   if (refs.size + records.size !== names.size) throw new SyncError(SELECTION_ERROR)
   return { refs, records }
 }
@@ -241,7 +262,14 @@ function checkDirection(direction: ManualSyncInput['direction']) {
   if (direction !== 'push' && direction !== 'pull') throw new SyncError('请选择凭据上传或下载。')
 }
 
+/** 列出某个方向来源端可选的凭据；统一同步也用同一次读取来生成同步范围。 */
 export async function listCredentialEntries(options: CredentialEntryOptions): Promise<string[]> {
+  const { protectedRefs, entries } = await readCredentialSource(options)
+  return credentialNames(eligibleEntries(entries, protectedRefs))
+}
+
+/** 读出某个方向的来源端凭据，并给出要保护起来的名字。 */
+export async function readCredentialSource(options: CredentialEntryOptions) {
   const { direction, filename, transport, key, signal } = options
   checkDirection(direction)
   checkSignal(signal)
@@ -257,8 +285,7 @@ export async function listCredentialEntries(options: CredentialEntryOptions): Pr
       checkSignal(signal)
       source = remote ? decodeCredentialSnapshot(remote.bytes, key) : emptyEntries()
     }
-    const { refs, records } = eligibleEntries(source, protectedRefs)
-    return [...[...refs.keys()].map(name => `ref:${name}`), ...[...records.keys()].map(name => `record:${name}`)].sort()
+    return { protectedRefs, entries: source }
   } catch (error) {
     if (error instanceof SyncError) throw error
     checkSignal(signal)
@@ -266,18 +293,18 @@ export async function listCredentialEntries(options: CredentialEntryOptions): Pr
   }
 }
 
-export function createCredentialSync() {
+export function createCredentialSync(shared?: { current: boolean }, ground: readonly string[] = ['ref:']) {
   const confirmationSecret = randomBytes(32)
-  let running = false
+  const busy = shared ?? { current: false }
 
   return async function run(options: CredentialSyncOptions): Promise<ManualSyncResult> {
-    const { confirmation, direction, transport, key, signal } = options
+    const { confirmation, direction, transport, key, signal, eligible, selection: picked } = options
     checkDirection(direction)
-    if (running) throw new SyncError('上一轮凭据同步还在运行。请等它结束后重新预览。')
-    running = true
+    if (busy.current) throw new SyncError('上一轮同步还在运行。请等它结束后重新预览。')
+    busy.current = true
     try {
       checkSignal(signal)
-      const selection = normalizeSelection(options.selection)
+      const selection = normalizeSelection(picked ?? ground)
       const filename = resolve(options.filename)
       const protectedRefs = new Set(options.protectedRefs)
       const remote = await transport.read()
@@ -291,13 +318,13 @@ export function createCredentialSync() {
         if (!remote && direction === 'pull') throw new SyncError(SELECTION_ERROR)
         const { text, entries: stored } = parseLocal(local)
         const saved = remote ? decodeCredentialSnapshot(remote.bytes, key) : emptyEntries()
-        const source = selectEntries(eligibleEntries(direction === 'push' ? stored : saved, protectedRefs), selection)
+        const source = selectEntries(eligibleEntries(direction === 'push' ? stored : saved, protectedRefs), selection, eligible)
         const target = direction === 'push' ? saved : stored
         const { added, replaced, edits } = planMerge(source, target)
-        if (added + replaced === 0) return { summary: '没有需要同步的凭据。', changed: [], applied: [] }
+        const counts = (options.describe ?? defaultDescribe)({ added, replaced })
+        if (added + replaced === 0) return { summary: counts, changed: [], applied: [] }
         if (direction === 'push') requireFileVersion(remote)
         const changed = [FILE_MARKER]
-        const counts = `新增 ${added} 项，覆盖同名凭据 ${replaced} 项。`
         const output = direction === 'push' ? encodeCredentialSnapshot(mergeEntries(target, edits), key) : renderLocal(text, stored, edits)
         if (typeof output === 'string' && Buffer.byteLength(output) > MAX_SNAPSHOT_BYTES) {
           throw new SyncError('合并后的本机凭据文件超过 256 KiB。')
@@ -306,7 +333,7 @@ export function createCredentialSync() {
           const action = direction === 'push' ? '将合并到远端凭据快照。' : '将合并到本机凭据文件。同步不会保留覆盖前的值。'
           return {
             summary: `${action}${counts}请确认后再应用。`, changed, applied: [], confirmation: token.toString('hex'),
-            credentialCounts: { added, replaced },
+            ...options.describe === undefined ? { credentialCounts: { added, replaced } } : {},
           }
         }
         checkSignal(signal)
@@ -334,7 +361,7 @@ export function createCredentialSync() {
         ? '本机凭据文件正在写入。请等写入结束后重新预览。'
         : SYNC_ERROR)
     } finally {
-      running = false
+      busy.current = false
     }
   }
 }

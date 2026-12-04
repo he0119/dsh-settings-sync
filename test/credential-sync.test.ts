@@ -273,3 +273,36 @@ test('push requires a strong remote version and cancellation leaves both stores 
   assert.equal(writes(), 0)
   assert.equal(await readFile(filename, 'utf8'), sample)
 })
+
+test('同步范围之外的名字即使被点名也不搬，范围名单和勾选一起决定搬什么', async t => {
+  const local = [sample, '  SECOND_KEY: pretend-second', 'records:',
+    '  testing/api: {kind: api-key, key: pretend-key}', ''].join('\n').replace('pretend-source\n\n', 'pretend-source\n')
+  const { run, args, writes, readRemote } = await fixture(t, local)
+  const push = { ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY', 'ref:SECOND_KEY'] }
+  // 只允许 FAKE_KEY 进同步范围；SECOND_KEY 虽被选中，但不在范围内。
+  await assert.rejects(run({ ...push, eligible: new Set(['ref:FAKE_KEY']) }), /选择无效或已不可用/)
+  const preview = await run({ ...push, eligible: new Set(['ref:FAKE_KEY', 'ref:SECOND_KEY']) })
+  assert.ok(preview.confirmation)
+  await run({ ...push, eligible: new Set(['ref:FAKE_KEY', 'ref:SECOND_KEY']), confirmation: preview.confirmation })
+  assert.equal(writes(), 1)
+  const saved = decodeCredentialSnapshot(readRemote()!.bytes, key)
+  assert.deepEqual([...saved.refs.keys()].sort(), ['FAKE_KEY', 'SECOND_KEY'])
+})
+
+test('统一同步传入摘要写法时，预览里的计数由它决定', async t => {
+  const { run, args } = await fixture(t, sample)
+  const push = { ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY'],
+    describe: ({ added, replaced }: { added: number; replaced: number }) => `凭据：新增 ${added} 项，覆盖同名凭据 ${replaced} 项。` }
+  const preview = await run(push)
+  assert.match(preview.summary, /凭据：新增 1 项，覆盖同名凭据 0 项。/)
+  assert.equal(preview.credentialCounts, undefined)
+})
+
+test('配置和凭据共用的运行开关能挡住并发的第二条同步', async t => {
+  const { args } = await fixture(t, sample)
+  const busy = { current: false }
+  const run = createCredentialSync(busy)
+  busy.current = true
+  await assert.rejects(run({ ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY'] }), /上一轮同步还在运行/)
+  busy.current = false
+})
