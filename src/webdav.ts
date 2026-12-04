@@ -30,6 +30,10 @@ export function requireFileVersion(previous: Pick<RemoteSnapshot, 'etag'> | null
   }
 }
 
+/**
+ * 把用户填写的地点当成一个文件夹：只会在这里面存 `dsh-settings.bin`。
+ * 没写结尾斜杠的按文件夹处理，这样填 `…/dsh` 和 `…/dsh/` 是同一个地方；不认单独的同步文件地址。
+ */
 export function snapshotUrl(value: string) {
   let url
   try { url = new URL(value) } catch {
@@ -38,7 +42,7 @@ export function snapshotUrl(value: string) {
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
     throw new SyncError('请输入 HTTPS 地址。地址中不能带用户名、密码、查询参数或片段。')
   }
-  if (url.pathname.endsWith('/')) url.pathname += 'dsh-settings.bin'
+  url.pathname = url.pathname.endsWith('/') ? `${url.pathname}dsh-settings.bin` : `${url.pathname}/dsh-settings.bin`
   return url
 }
 

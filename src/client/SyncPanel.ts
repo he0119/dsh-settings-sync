@@ -40,6 +40,18 @@ interface SyncPanelProps {
 
 const endpoint = '/api/dsh-settings-sync/run'
 
+/** 用户写的地点按文件夹解释：补上结尾斜杠；写不出合法地址时返回 undefined。 */
+function folderAddress(value: string): URL | undefined {
+  if (!value) return undefined
+  try {
+    const url = new URL(value)
+    if (!url.pathname.endsWith('/')) url.pathname += '/'
+    return url
+  } catch {
+    return undefined
+  }
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
@@ -229,7 +241,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     setFeedback(null)
     try {
       const rawUrl = url.trim()
-      const parsed = rawUrl ? new URL(rawUrl) : undefined
+      // 地址一律当成文件夹：存的时候补上结尾斜杠，填写 …/dsh 和 …/dsh/ 存成同一个值。
+      const parsed = folderAddress(rawUrl)
       if (parsed ? parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash
         : Boolean(address.url || (auto && !address.auto))) {
         throw new Error(t('addressHint'))

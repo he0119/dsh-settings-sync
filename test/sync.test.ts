@@ -151,9 +151,16 @@ test('old snapshots, tampered snapshots and oversized patches are refused', asyn
   assert.throws(() => encodeSnapshot({ entries: huge, credentials: { refs: {}, records: {} } }, key), /超过 256 KiB/)
 })
 
-test('accepts both a WebDAV directory and an existing sync file', () => {
+test('地点一律当文件夹用：只会在里面存 dsh-settings.bin', () => {
   assert.equal(snapshotUrl('https://dav.example.test/config/').href, 'https://dav.example.test/config/dsh-settings.bin')
-  assert.equal(snapshotUrl('https://dav.example.test/custom.bin').href, 'https://dav.example.test/custom.bin')
+  // 没写结尾斜杠的按同一个文件夹处理。
+  assert.equal(snapshotUrl('https://dav.example.test/config').href, 'https://dav.example.test/config/dsh-settings.bin')
+  // 以前允许填同步文件的完整地址，现在也当成文件夹，文件名原样保留为其中的一部分。
+  assert.equal(snapshotUrl('https://dav.example.test/custom.bin').href, 'https://dav.example.test/custom.bin/dsh-settings.bin')
+  assert.equal(snapshotUrl('https://dav.example.test/').href, 'https://dav.example.test/dsh-settings.bin')
+  assert.throws(() => snapshotUrl('http://dav.example.test/config/'), /请输入 HTTPS 地址/)
+  assert.throws(() => snapshotUrl('https://user:pw@dav.example.test/config/'), /请输入 HTTPS 地址/)
+  assert.throws(() => snapshotUrl('https://dav.example.test/config/?a=1'), /请输入 HTTPS 地址/)
 })
 
 test('local-only filters never reach the snapshot', async () => {

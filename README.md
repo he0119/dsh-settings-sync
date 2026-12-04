@@ -16,7 +16,7 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 
 在 WebDAV 服务器上创建存放快照的目录。可在终端用 `openssl rand -hex 32` 生成一次密钥，在两台设备的插件详情页填写同一份「同步加密密钥」。也可以通过本机凭据存储或启动环境设置 `DSH_SETTINGS_SYNC_KEY`。
 
-在两台设备的插件详情页找到「同步配置」，填写以 `/` 结尾的 HTTPS WebDAV 目录地址。插件会使用目录下的 `dsh-settings.bin`，也可以沿用已有的完整文件地址。服务器需要登录时，同时填写用户名和密码，再点击「保存设置」。密码保存在 DSH 凭据存储中，留空会保留已保存的密码。使用启动环境时可继续通过 `DSH_SETTINGS_SYNC_PASSWORD` 提供密码。
+在两台设备的插件详情页找到「同步配置」，填写 HTTPS WebDAV 文件夹地址。插件只在这个文件夹里读写 `dsh-settings.bin`；地址没写结尾斜杠也按文件夹处理，填 `…/dsh` 和 `…/dsh/` 是同一个地方。服务器需要登录时，同时填写用户名和密码，再点击「保存设置」。密码保存在 DSH 凭据存储中，留空会保留已保存的密码。使用启动环境时可继续通过 `DSH_SETTINGS_SYNC_PASSWORD` 提供密码。
 
 仅本机清单也可以直接写进配置补丁：
 
