@@ -22,9 +22,10 @@ Create a directory for the snapshots on the WebDAV server. Generate a key once i
 devices. You can also provide it through the local credential store or the
 `DSH_SETTINGS_SYNC_KEY` environment variable at startup.
 
-In the plugin detail page on both devices, find "Sync settings" and enter an HTTPS WebDAV folder
-URL. The plugin only reads and writes `dsh-settings.bin` inside that folder; a URL without a trailing
-slash counts as a folder too, so `…/dsh` and `…/dsh/` mean the same place. When the server needs a login, fill in the user name
+In the plugin detail page on both devices, find "Sync settings" and enter an HTTPS WebDAV
+directory URL. The plugin creates a `dsh-settings-sync` folder inside it and keeps `dsh-settings.bin`
+there; the folder is created on the first upload, so you do not have to make it by hand. A URL
+without a trailing slash counts as a directory too, so `…/dav` and `…/dav/` mean the same place. When the server needs a login, fill in the user name
 and password, then click "Save settings". The password is stored in the DSH credential store;
 leaving it blank keeps the saved password. With the startup environment you can keep providing the
 password through `DSH_SETTINGS_SYNC_PASSWORD`.

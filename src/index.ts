@@ -16,7 +16,7 @@ import { decodeSnapshot, emptyCredentials, encryptionKey } from './snapshot.ts'
 import type { SnapshotCredentials } from './snapshot.ts'
 import { createSync } from './sync.ts'
 import type { ManualSyncInput, ManualSyncResult, PatchAccess, SyncChannel, SyncInput } from './sync.ts'
-import { snapshotUrl, webdav } from './webdav.ts'
+import { snapshotUrl, syncDirectoryUrl, webdav } from './webdav.ts'
 import { CREDENTIAL_ENTRY, scopeCredentialNames, stripCredentialTag } from './sync-scope.ts'
 
 export const inject = ['settings', 'configEditor']
@@ -133,6 +133,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     const { url: configuredUrl, username: configuredUsername, passwordRef, passwordEnv, keyEnv, localOnly } = config.sync
     const ref = passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
     const url = snapshotUrl(configuredUrl.get())
+    // 用户填的是上级目录；快照放在插件自己那一层，第一次写入前建出来。
+    const directory = syncDirectoryUrl(configuredUrl.get())
     const username = configuredUsername.get()
     const destination = configuredUrl.get()
     const selection = JSON.stringify([localOnly.get()])
@@ -196,7 +198,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     }
     /** 读远端快照里的凭据；远端还没有快照时就是空的一本。 */
     const remoteCredentials = async (): Promise<SnapshotCredentials> => {
-      const remote = await webdav(url, { username, password, signal }).read()
+      const remote = await webdav(url, { username, password, signal, directory }).read()
       return remote ? decodeSnapshot(remote.bytes, key).credentials : emptyCredentials()
     }
     if (listOnly) {
@@ -217,7 +219,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     const manual = input.direction !== 'auto'
     return sync({
       direction, confirmation, url: url.href, username,
-      transport: webdav(url, { username, password, signal }), key,
+      transport: webdav(url, { username, password, signal, directory }), key,
       access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(),
       signal, channel, checkActive,
       ...manual && credentialStore

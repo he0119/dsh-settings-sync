@@ -7,7 +7,7 @@ import type { PatchAccess } from '../src/sync.ts'
 import { stripPaths, stripWhere } from '../src/patch-view.ts'
 import type { PatchConfig } from '../src/patch-view.ts'
 import type { SnapshotTransport } from '../src/webdav.ts'
-import { snapshotUrl } from '../src/webdav.ts'
+import { snapshotUrl, syncDirectoryUrl, webdav } from '../src/webdav.ts'
 
 const key = Buffer.alloc(32, 1)
 
@@ -151,16 +151,50 @@ test('old snapshots, tampered snapshots and oversized patches are refused', asyn
   assert.throws(() => encodeSnapshot({ entries: huge, credentials: { refs: {}, records: {} } }, key), /超过 256 KiB/)
 })
 
-test('地点一律当文件夹用：只会在里面存 dsh-settings.bin', () => {
-  assert.equal(snapshotUrl('https://dav.example.test/config/').href, 'https://dav.example.test/config/dsh-settings.bin')
-  // 没写结尾斜杠的按同一个文件夹处理。
-  assert.equal(snapshotUrl('https://dav.example.test/config').href, 'https://dav.example.test/config/dsh-settings.bin')
-  // 以前允许填同步文件的完整地址，现在也当成文件夹，文件名原样保留为其中的一部分。
-  assert.equal(snapshotUrl('https://dav.example.test/custom.bin').href, 'https://dav.example.test/custom.bin/dsh-settings.bin')
-  assert.equal(snapshotUrl('https://dav.example.test/').href, 'https://dav.example.test/dsh-settings.bin')
-  assert.throws(() => snapshotUrl('http://dav.example.test/config/'), /请输入 HTTPS 地址/)
-  assert.throws(() => snapshotUrl('https://user:pw@dav.example.test/config/'), /请输入 HTTPS 地址/)
-  assert.throws(() => snapshotUrl('https://dav.example.test/config/?a=1'), /请输入 HTTPS 地址/)
+test('填的地址是上级目录，插件在它下面自建一层再放快照', () => {
+  assert.equal(syncDirectoryUrl('https://dav.example.test/dav').href, 'https://dav.example.test/dav/dsh-settings-sync/')
+  assert.equal(syncDirectoryUrl('https://dav.example.test/dav/').href, 'https://dav.example.test/dav/dsh-settings-sync/')
+  assert.equal(snapshotUrl('https://dav.example.test/dav').href, 'https://dav.example.test/dav/dsh-settings-sync/dsh-settings.bin')
+  assert.equal(snapshotUrl('https://dav.example.test/').href, 'https://dav.example.test/dsh-settings-sync/dsh-settings.bin')
+  assert.throws(() => snapshotUrl('http://dav.example.test/dav'), /请输入 HTTPS 地址/)
+  assert.throws(() => snapshotUrl('https://user:pw@dav.example.test/dav'), /请输入 HTTPS 地址/)
+  assert.throws(() => snapshotUrl('https://dav.example.test/dav?a=1'), /请输入 HTTPS 地址/)
+})
+
+test('第一次写入遇到 409 时先建出自己那层目录，再重试一次', async () => {
+  const calls: { method: string; path: string; headers: Record<string, string> }[] = []
+  let putAttempts = 0
+  const fetcher = async (target: string | URL, options: { method?: string; headers: Record<string, string> }) => {
+    const url = new URL(String(target))
+    calls.push({ method: options.method ?? 'GET', path: url.pathname, headers: options.headers })
+    if (options.method === 'MKCOL') return new Response(null, { status: 201 })
+    if (options.method === 'PUT') {
+      putAttempts += 1
+      // 第一次说目录不存在，建完之后成功。
+      return new Response(null, { status: putAttempts === 1 ? 409 : 201 })
+    }
+    return new Response(null, { status: 404 })
+  }
+  const directory = syncDirectoryUrl('https://dav.example.test/dav')
+  const client = webdav(snapshotUrl('https://dav.example.test/dav'), { directory, fetcher })
+  await client.write(Buffer.from('x'), null)
+  assert.deepEqual(calls.map(call => `${call.method} ${call.path}`), [
+    'PUT /dav/dsh-settings-sync/dsh-settings.bin',
+    'MKCOL /dav/',
+    'MKCOL /dav/dsh-settings-sync/',
+    'PUT /dav/dsh-settings-sync/dsh-settings.bin',
+  ])
+  assert.equal(putAttempts, 2)
+})
+
+test('建目录被拒绝时如实报错，不重试写入', async () => {
+  const fetcher = async (_target: string | URL, options: { method?: string }) => {
+    if (options.method === 'MKCOL') return new Response(null, { status: 403 })
+    return new Response(null, { status: 409 })
+  }
+  const directory = syncDirectoryUrl('https://dav.example.test/dav')
+  const client = webdav(snapshotUrl('https://dav.example.test/dav'), { directory, fetcher })
+  await assert.rejects(client.write(Buffer.from('x'), null), /不允许在这个位置建同步文件夹/)
 })
 
 test('local-only filters never reach the snapshot', async () => {

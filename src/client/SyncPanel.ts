@@ -40,7 +40,7 @@ interface SyncPanelProps {
 
 const endpoint = '/api/dsh-settings-sync/run'
 
-/** 用户写的地点按文件夹解释：补上结尾斜杠；写不出合法地址时返回 undefined。 */
+/** 用户写的是上级目录：统一补上结尾斜杠，写不出合法地址时返回 undefined。 */
 function folderAddress(value: string): URL | undefined {
   if (!value) return undefined
   try {
