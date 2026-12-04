@@ -12,10 +12,11 @@ test('web preview requires an authenticated route and only a fresh web confirmat
   let credentialPreviews = 0
   let credentialLists = 0
   let writes = 0
-  const sync = createSync({
-    describe: () => [{ ns: 'example', value: { enabled: true }, revision: 1 }],
-    mutate: async () => assert.fail('push should not mutate local settings'),
-  })
+  const access = {
+    read: () => new Map([['example', { enabled: true }]]),
+    write: async () => assert.fail('push should not mutate local configuration'),
+  }
+  const sync = createSync(access)
   const run = async (input: ManualSyncInput, signal: AbortSignal | undefined, channel: SyncChannel) => {
     if (input.scope === 'credentials') {
       assert.deepEqual(input.selection, ['ref:EXAMPLE'])
@@ -24,7 +25,7 @@ test('web preview requires an authenticated route and only a fresh web confirmat
     }
     return sync({
       ...input, signal, channel, key,
-      url: 'https://example.test/snapshot.bin', fields: ['example:enabled'],
+      url: 'https://example.test/snapshot.bin', access,
       transport: { read: async () => null, write: async () => { writes += 1 } },
     })
   }

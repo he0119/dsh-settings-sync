@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-config-editor'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { createHash } from 'node:crypto'
@@ -8,14 +9,18 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import Schema from '@deepseek-ai/schemastery'
 import { SyncError } from './error.ts'
 import { createCredentialSync, listCredentialEntries } from './credential-sync.ts'
+import { localOnlyState, nodeId } from './local-only.ts'
+import { flattenConfig, splitKey, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
+import type { PatchConfig } from './patch-view.ts'
 import { registerSyncRoute } from './web.ts'
 import { encryptionKey } from './snapshot.ts'
-import { listSettingEntries } from './settings-fields.ts'
 import { createSync } from './sync.ts'
-import type { ManualSyncInput, ManualSyncResult, SyncChannel, SyncInput } from './sync.ts'
+import type { ManualSyncInput, ManualSyncResult, PatchAccess, SyncChannel, SyncInput } from './sync.ts'
 import { snapshotUrl, webdav } from './webdav.ts'
 
-export const inject = ['settings', 'tools']
+export const inject = ['tools', 'settings', 'configEditor']
+
+type ProfileRow = ReturnType<Context['configEditor']['entries']>[number]
 
 export const Config = Schema.object({
   sync: Schema.object({
@@ -25,17 +30,64 @@ export const Config = Schema.object({
     passwordRef: Schema.string().default('').description('WebDAV password credential reference').volatile(),
     passwordEnv: Schema.string().default('').description('Legacy WebDAV password credential reference').volatile(),
     keyEnv: Schema.string().default('DSH_SETTINGS_SYNC_KEY').volatile(),
-    fields: Schema.array(Schema.string()).default([]).description('Settings to sync, in entryId:field form').volatile(),
-    groupRules: Schema.array(Schema.string()).default([]).description('Groups to sync, including future fields, and exceptions').volatile(),
+    localOnly: Schema.array(Schema.string()).default([])
+      .description('Entries or key paths that stay on this machine, in entryId or entryId:key.path form').volatile(),
   }).default({}),
 })
 
+/** 同步插件自己的那条配置不能同步：两台设备的地址、用户名、范围各不相同。 */
+const OWN_ENTRY = 'settings-sync'
+
 export function apply(ctx: Context, config: ReturnType<typeof Config>) {
-  const sync = createSync(ctx.settings)
+  function patchAccess(): PatchAccess {
+    return {
+      read() {
+        const entries = new Map<string, PatchConfig>()
+        for (const { entry, override } of ctx.configEditor.configuration()) {
+          const id = entry.options.id
+          if (id === OWN_ENTRY) continue
+          const value = override as PatchConfig
+          if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length === 0) continue
+          entries.set(id, structuredClone(value) as PatchConfig)
+        }
+        return entries
+      },
+      async write(id, next) {
+        const row = ctx.configEditor.entries().find(candidate => candidate.options.id === id)
+        if (row === undefined) throw new SyncError(`本机没有条目「${id}」，这条配置已跳过。`)
+        await ctx.configEditor.editRow(row, () => next as Record<string, unknown>)
+      },
+    }
+  }
+
+  /** 去掉仅本机条目/键、!!js 表达式，以及设置接口标成秘密的字段。 */
+  function makeFilter() {
+    const state = localOnlyState(config.sync.localOnly.get())
+    const secrets = new Map<string, string[][]>()
+    for (const form of ctx.settings.describe({ redactSecrets: true })) {
+      if (form.secrets?.length) secrets.set(form.ns, form.secrets.map(secret => [...secret.path]))
+    }
+    return (value: PatchConfig, id: string) => {
+      const visible = stripWhere(stripExpressions(value), path => !state.isLocalOnly(nodeId([id, ...path])))
+      return stripPaths(visible, secrets.get(id) ?? [])
+    }
+  }
+
+  function listEntries() {
+    const filter = makeFilter()
+    const entries: string[] = []
+    for (const [id, value] of patchAccess().read()) {
+      const visible = filter(value, id)
+      for (const key of flattenConfig(visible).keys()) entries.push(nodeId([id, ...splitKey(key)]))
+    }
+    return entries.sort()
+  }
+
+  const sync = createSync(patchAccess())
   const syncCredentials = createCredentialSync()
   const unload = new AbortController()
   let autoStatus: { target: string; summary: string } | undefined
-  const autoTarget = () => JSON.stringify([config.sync.url.get(), config.sync.username.get()])
+  const autoTarget = () => JSON.stringify([config.sync.url.get(), config.sync.username.get(), config.sync.localOnly.get()])
   let checking = false
   const passwordRecord = (url: string, username: string) => credentialKey('dsh-settings-sync',
     `webdav-${createHash('sha256').update(JSON.stringify([url, username])).digest('hex')}`)
@@ -44,16 +96,14 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   function runSync(input: ManualSyncInput, callerSignal: AbortSignal, channel: 'web', listOnly: true): Promise<{ entries: string[] }>
   async function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false) {
     const { direction, confirmation } = input
-    const { url: configuredUrl, username: configuredUsername, passwordRef, passwordEnv, keyEnv, fields, groupRules } = config.sync
+    const { url: configuredUrl, username: configuredUsername, passwordRef, passwordEnv, keyEnv, localOnly } = config.sync
     const ref = passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
     const url = snapshotUrl(configuredUrl.get())
     const username = configuredUsername.get()
     const destination = configuredUrl.get()
-    const selectedFields = [...fields.get()]
-    const selectedGroups = [...groupRules.get()]
-    const selection = JSON.stringify([selectedFields, selectedGroups])
+    const selection = JSON.stringify([localOnly.get()])
     const checkActive = () => {
-      if (JSON.stringify([fields.get(), groupRules.get()]) !== selection) {
+      if (JSON.stringify([config.sync.localOnly.get()]) !== selection) {
         throw new SyncError('同步范围已变化。请重新预览。')
       }
       if (direction === 'auto' && (!config.sync.auto.get() || configuredUrl.get() !== destination ||
@@ -108,19 +158,20 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       if (listOnly) return { entries: await listCredentialEntries(options) }
       return syncCredentials({ ...options, selection: input.selection ?? [] })
     }
-    if (listOnly) throw new SyncError('此操作需要选择凭据同步。')
+    if (listOnly) return { entries: listEntries() }
     return sync({
       direction, confirmation, url: url.href, username,
-      transport: webdav(url, { username, password, signal }), key, fields: selectedFields, groupRules: selectedGroups,
+      transport: webdav(url, { username, password, signal }), key,
+      access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(),
       signal, channel, checkActive,
     })
   }
 
   const tool = defineTool({
     name: 'sync_settings',
-    description: 'Preview syncing selected DSH settings or the local credentials document over WebDAV. To apply, obtain user confirmation for the current scope and pass the confirmation value. Never ask for credentials in chat.',
+    description: 'Preview syncing this profile\'s plugin configuration patch (every entry except the ones marked local-only) or the local credentials document over WebDAV. To apply, obtain user confirmation for the current scope and pass the confirmation value. Never ask for credentials in chat.',
     parameters: {
-      direction: { type: 'string', enum: ['push', 'pull'], required: true, description: 'push uploads local settings, pull imports remote settings.' },
+      direction: { type: 'string', enum: ['push', 'pull'], required: true, description: 'push uploads local configuration, pull imports remote configuration.' },
       scope: { type: 'string', enum: ['settings', 'credentials'], description: 'settings by default; credentials selects the local credentials document.' },
       selection: { type: 'array', items: { type: 'string' }, description: 'Required for credentials. Choose exact IDs such as ref:NAME or record:scope/id. Keep the same selection for confirmation.' },
       confirmation: { type: 'string', description: 'Omit for preview. Pass the previous result’s confirmation after the user approves the displayed changes.' },
@@ -155,7 +206,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       if (!config.sync.auto.get()) return '自动同步已关闭。'
       return autoStatus?.target === autoTarget() ? autoStatus.summary : '等待第一次自动检查。'
     }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true),
-    () => ({ entries: listSettingEntries(ctx.settings.describe({ redactSecrets: true })) })), 'settings sync web route')
+    () => ({ entries: listEntries() })), 'settings sync web route')
   })
   ctx.effect(() => {
     const timer = setInterval(async () => {

@@ -1,32 +1,19 @@
 import { SyncError } from './error.ts'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
-import { fieldSelector, scalar } from './settings-fields.ts'
-import type { SnapshotValue } from './settings-fields.ts'
-export type { SnapshotValue } from './settings-fields.ts'
+import { assertSyncable } from './patch-view.ts'
+import type { PatchConfig } from './patch-view.ts'
 
+export type { PatchConfig } from './patch-view.ts'
+
+/** 加密快照的大小上限。 */
 export const MAX_SNAPSHOT_BYTES = 256 * 1024
-const HEADER = Buffer.from('DSH-settings-sync/1\n')
+const HEADER = Buffer.from('DSH-settings-sync/2\n')
+const LEGACY_HEADER = Buffer.from('DSH-settings-sync/1\n')
 const IV_LENGTH = 12
 const TAG_LENGTH = 16
+const ENTRY_ID = /^[A-Za-z0-9_@][A-Za-z0-9_@/.-]{0,99}$/
 
 export type SnapshotKey = Buffer<ArrayBuffer>
-
-export function validateFields(fields: readonly string[]) {
-  if (!fields.length) {
-    throw new SyncError('请先选择并保存要同步的字段。')
-  }
-  const names = new Set(fields)
-  if (names.size !== fields.length) {
-    throw new SyncError('同步字段清单包含重复字段。')
-  }
-  const selected = [...names].sort().map(fieldSelector)
-  for (const { namespace, path } of selected) {
-    if (path.slice(1).some((_, i) => names.has(`${namespace}:${path.slice(0, i + 1).join('.')}`))) {
-      throw new SyncError('sync.fields 不能同时选择一个字段及其子字段。')
-    }
-  }
-  return selected
-}
 
 export function encryptionKey(secret: string | undefined): SnapshotKey {
   if (secret === undefined || !/^[0-9a-fA-F]{64}$/.test(secret)) {
@@ -35,11 +22,23 @@ export function encryptionKey(secret: string | undefined): SnapshotKey {
   return Buffer.from(secret, 'hex')
 }
 
-export function encodeSnapshot(entries: ReadonlyMap<string, SnapshotValue>, key: SnapshotKey) {
-  validateFields([...entries.keys()])
-  const plaintext = JSON.stringify([...entries.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+function isEntry(value: unknown): value is [string, PatchConfig] {
+  if (!Array.isArray(value) || value.length !== 2) return false
+  const [id, config] = value as [unknown, unknown]
+  if (typeof id !== 'string' || !ENTRY_ID.test(id)) return false
+  return typeof config === 'object' && config !== null && !Array.isArray(config)
+}
+
+export function encodeSnapshot(entries: ReadonlyMap<string, PatchConfig>, key: SnapshotKey) {
+  if (!entries.size) throw new SyncError('没有可同步的配置。')
+  const pairs = [...entries].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+  for (const [id, config] of pairs) {
+    if (!ENTRY_ID.test(id)) throw new SyncError('快照里的条目 ID 无效。')
+    assertSyncable(config)
+  }
+  const plaintext = JSON.stringify(pairs)
   if (HEADER.length + IV_LENGTH + TAG_LENGTH + Buffer.byteLength(plaintext) > MAX_SNAPSHOT_BYTES) {
-    throw new SyncError('快照超过 256 KiB。请减少同步字段或缩短文本。')
+    throw new SyncError('配置快照超过 256 KiB。请把不参与同步的条目设为仅本机。')
   }
   const iv = randomBytes(IV_LENGTH)
   const cipher = createCipheriv('aes-256-gcm', key, iv)
@@ -48,22 +47,20 @@ export function encodeSnapshot(entries: ReadonlyMap<string, SnapshotValue>, key:
   return Buffer.concat([HEADER, iv, cipher.getAuthTag(), encrypted])
 }
 
-function isEntry(pair: unknown): pair is [string, SnapshotValue] {
-  return Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && scalar(pair[1])
-}
-
 export function decodeSnapshot(bytes: Buffer, key: SnapshotKey) {
+  if (bytes.subarray(0, LEGACY_HEADER.length).equals(LEGACY_HEADER)) {
+    throw new SyncError('远端快照由旧版本上传，当前版本读不了。请两台设备都升级后重新上传一次。')
+  }
   try {
     const offset = HEADER.length + IV_LENGTH + TAG_LENGTH
     if (bytes.length <= offset || bytes.length > MAX_SNAPSHOT_BYTES ||
-        !bytes.subarray(0, HEADER.length).equals(HEADER)) throw new Error()
+      !bytes.subarray(0, HEADER.length).equals(HEADER)) throw new Error()
     const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(HEADER.length, HEADER.length + IV_LENGTH))
     decipher.setAAD(HEADER)
     decipher.setAuthTag(bytes.subarray(HEADER.length + IV_LENGTH, offset))
     const plaintext = Buffer.concat([decipher.update(bytes.subarray(offset)), decipher.final()])
     const entries: unknown = JSON.parse(plaintext.toString())
     if (!Array.isArray(entries) || !entries.every(isEntry)) throw new Error()
-    validateFields(entries.map(([name]) => name))
     return new Map(entries)
   } catch {
     throw new SyncError('无法读取远端快照。请检查密钥是否相同，以及文件是否由本插件生成。')

@@ -232,7 +232,7 @@ test('snapshots are separate from settings, authenticated, bounded and error tex
   const expected = { message: '无法读取远端凭据快照。请检查同步密钥和快照格式。' }
   assert.throws(() => decodeCredentialSnapshot(tampered, key), expected)
   assert.throws(() => decodeCredentialSnapshot(a, Buffer.alloc(32)), expected)
-  assert.throws(() => decodeCredentialSnapshot(encodeSnapshot(new Map([['settings:value', true]]), key), key), expected)
+  assert.throws(() => decodeCredentialSnapshot(encodeSnapshot(new Map([['settings', { value: true }]]), key), key), expected)
   assert.throws(() => decodeCredentialSnapshot(Buffer.alloc(MAX_SNAPSHOT_BYTES + 1), key), expected)
   assert.throws(() => encodeCredentialSnapshot({ refs: new Map([['pretend-invalid:key', 'fake-private']]), records: new Map() }, key), expected)
 })
