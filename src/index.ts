@@ -5,7 +5,6 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { createHash } from 'node:crypto'
 import { credentialKey, credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
 import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentials-local'
-import { defineTool } from '@deepseek-ai/dsh-tools'
 import Schema from '@deepseek-ai/schemastery'
 import { SyncError } from './error.ts'
 import { createCredentialSync, listCredentialEntries } from './credential-sync.ts'
@@ -18,7 +17,7 @@ import { createSync } from './sync.ts'
 import type { ManualSyncInput, ManualSyncResult, PatchAccess, SyncChannel, SyncInput } from './sync.ts'
 import { snapshotUrl, webdav } from './webdav.ts'
 
-export const inject = ['tools', 'settings', 'configEditor']
+export const inject = ['settings', 'configEditor']
 
 type ProfileRow = ReturnType<Context['configEditor']['entries']>[number]
 
@@ -187,40 +186,6 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     })
   }
 
-  const tool = defineTool({
-    name: 'sync_settings',
-    description: 'Preview syncing this profile\'s plugin configuration patch (every entry except the ones marked local-only) or the local credentials document over WebDAV. To apply, obtain user confirmation for the current scope and pass the confirmation value. Never ask for credentials in chat.',
-    parameters: {
-      direction: { type: 'string', enum: ['push', 'pull'], required: true, description: 'push uploads local configuration, pull imports remote configuration.' },
-      scope: { type: 'string', enum: ['settings', 'credentials'], description: 'settings by default; credentials selects the local credentials document.' },
-      selection: { type: 'array', items: { type: 'string' }, description: 'Required for credentials. Choose exact IDs such as ref:NAME or record:scope/id. Keep the same selection for confirmation.' },
-      confirmation: { type: 'string', description: 'Omit for preview. Pass the previous result’s confirmation after the user approves the displayed changes.' },
-    },
-    output: {
-      schema: {
-        type: 'object', additionalProperties: false,
-        properties: {
-          summary: { type: 'string', required: true },
-          changed: { type: 'array', items: { type: 'string' }, required: true },
-          applied: { type: 'array', items: { type: 'string' }, required: true },
-          confirmation: { type: 'string' },
-        },
-      },
-      render: (_args, value) => [{
-        type: 'text', text: value.confirmation ? `${value.summary}\n确认值：${value.confirmation}` : value.summary,
-      }],
-    },
-    async execute({ direction, confirmation, scope, selection }, exec) {
-      return runSync({ direction, confirmation, scope, selection }, exec.signal, 'tool')
-    },
-  })
-  ctx.effect(() => {
-    const dispose = ctx.tools.register(tool)
-    return () => {
-      unload.abort()
-      dispose()
-    }
-  }, 'settings sync tool')
   ctx.inject(['webServer'], webCtx => {
     webCtx.effect(() => registerSyncRoute(webCtx.webServer, runSync, () => {
       if (!config.sync.auto.get()) return '自动同步已关闭。'
@@ -244,6 +209,9 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       }
     }, 60_000)
     timer.unref()
-    return () => clearInterval(timer)
+    return () => {
+      clearInterval(timer)
+      unload.abort()
+    }
   }, 'settings auto sync')
 }

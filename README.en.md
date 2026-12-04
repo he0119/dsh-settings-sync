@@ -58,15 +58,6 @@ encryption key.
 - With the plugin enabled, open **Plugins → Sync settings** in the web UI and find "Sync settings".
   Click "Preview upload" or "Preview download", review the entries and keys that would change, then
   click "Confirm upload" or "Confirm download". "Cancel" discards the preview.
-- You can also work from chat: say "preview upload of DSH configuration to WebDAV", check the
-  displayed entries, then say "apply this upload". On the other device, say "preview download of
-  DSH configuration from WebDAV", check the entries, then say "apply this download".
-- The `sync_settings` tool uploads with `direction: push` and downloads with `direction: pull`. Omit
-  `confirmation` on the first call; after the user confirms, the assistant repeats the same
-  direction and passes the `confirmation` value from the preview result. The tool uses that value to
-  check that the local configuration and the remote file still match the preview. The user confirms
-  through chat.
-
 ## What gets synced
 
 Sync scope lists every syncable entry in this device's patch file, expanded by entry and key, and
@@ -101,8 +92,7 @@ entries for this operation. The list displays names and starts with no entries s
 reports how many entries will be added or overwritten. Confirmation writes the selected entries.
 WebDAV stores a separate encrypted file by appending `.credentials.bin` to the settings snapshot
 name. The local WebDAV password and encryption key stay on the device. Automatic sync covers
-configuration only and never touches credentials. The chat tool takes `scope: credentials` and a
-`selection` of `ref:NAME` or `record:scope/id` IDs.
+configuration only and never touches credentials.
 
 - Entries are written as `ref:NAME` (credential reference) or `record:scope/id` (credential record).
   The preview shows counts and names, never values.
