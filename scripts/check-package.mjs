@@ -90,7 +90,7 @@ assert.equal(typeof host.Config, 'function')
 let clientModule
 const client = read('lib/client.js')
 assert.ok(client.startsWith('window.__ModuleLoader__.load('), '客户端产物不是 classic script 契约')
-runInNewContext(client, { window: { __ModuleLoader__: { load(value) { clientModule = value } } } })
+runInNewContext(client, { TextEncoder, window: { __ModuleLoader__: { load(value) { clientModule = value } } } })
 assert.equal(clientModule?.id, pkg.name)
 assert.equal(typeof clientModule.factory, 'function')
 const loaded = clientModule.factory(id => {

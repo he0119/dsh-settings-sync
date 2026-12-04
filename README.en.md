@@ -64,6 +64,21 @@ encryption key.
 
 ## What gets synced
 
+In Sync scope, expand plugins and setting groups, select fields, and click Save settings. Manual
+and automatic sync use the saved selection. Checking a group includes future syncable fields in it.
+Checking fields individually saves only those fields, even if you check every current field. You can
+uncheck a field or subgroup to exclude it from a selected group. You can also set `sync.fields` in
+the configuration patch to select specific fields.
+The encrypted settings snapshot can be up to 256 KiB. Update the plugin on both devices before
+syncing a snapshot with more than 128 fields.
+
+In the Credentials sync section, choose upload or download, then expand the source groups and select
+entries for this operation. The list displays names and starts with no entries selected. The preview reports how many
+entries will be added or overwritten. Confirmation writes the selected entries. WebDAV stores a
+separate encrypted file by appending `.credentials.bin` to the settings snapshot name. The local
+WebDAV password and encryption key stay on the device. Automatic sync covers regular settings.
+The chat tool takes `scope: credentials` and a `selection` of `ref:NAME` or `record:scope/id` IDs.
+
 - - A field is written as `plugin entry ID:field name`, with dots separating nested fields. The
   entry ID can be found in the DSH Cordis configuration or the plugin information. Both devices must
   enable the corresponding plugin. Live values that the DSH settings interface provides can be

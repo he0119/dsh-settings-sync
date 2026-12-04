@@ -1,37 +1,24 @@
 import { SyncError } from './error.ts'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
+import { fieldSelector, scalar } from './settings-fields.ts'
+import type { SnapshotValue } from './settings-fields.ts'
+export type { SnapshotValue } from './settings-fields.ts'
 
 export const MAX_SNAPSHOT_BYTES = 256 * 1024
-const MAX_FIELDS = 128
 const HEADER = Buffer.from('DSH-settings-sync/1\n')
 const IV_LENGTH = 12
 const TAG_LENGTH = 16
-const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
-const BLOCKED_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
 
-export type SnapshotValue = boolean | number | string
 export type SnapshotKey = Buffer<ArrayBuffer>
 
-export function fieldSelector(selector: string) {
-  const [namespace, field, ...rest] = selector.split(':')
-  const path = field?.split('.') ?? []
-  if (rest.length || !path.length || path.length > 8 ||
-      ![namespace, ...path].every(key => IDENTIFIER.test(key) && !BLOCKED_KEYS.has(key))) {
-    throw new SyncError('同步字段格式无效。请使用「插件条目 ID:字段名」，嵌套字段用点分隔。')
-  }
-  return { selector, namespace, path }
-}
-
-export function scalar(value: unknown): value is SnapshotValue {
-  return typeof value === 'boolean' || Number.isFinite(value) ||
-    (typeof value === 'string' && Buffer.byteLength(value) <= 4096)
-}
-
 export function validateFields(fields: readonly string[]) {
-  if (!fields.length || fields.length > MAX_FIELDS || new Set(fields).size !== fields.length) {
-    throw new SyncError('sync.fields 需要 1 至 128 个不同的字段。')
+  if (!fields.length) {
+    throw new SyncError('请先选择并保存要同步的字段。')
   }
   const names = new Set(fields)
+  if (names.size !== fields.length) {
+    throw new SyncError('同步字段清单包含重复字段。')
+  }
   const selected = [...names].sort().map(fieldSelector)
   for (const { namespace, path } of selected) {
     if (path.slice(1).some((_, i) => names.has(`${namespace}:${path.slice(0, i + 1).join('.')}`))) {
@@ -50,14 +37,15 @@ export function encryptionKey(secret: string | undefined): SnapshotKey {
 
 export function encodeSnapshot(entries: ReadonlyMap<string, SnapshotValue>, key: SnapshotKey) {
   validateFields([...entries.keys()])
+  const plaintext = JSON.stringify([...entries.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+  if (HEADER.length + IV_LENGTH + TAG_LENGTH + Buffer.byteLength(plaintext) > MAX_SNAPSHOT_BYTES) {
+    throw new SyncError('快照超过 256 KiB。请减少同步字段或缩短文本。')
+  }
   const iv = randomBytes(IV_LENGTH)
   const cipher = createCipheriv('aes-256-gcm', key, iv)
   cipher.setAAD(HEADER)
-  const plaintext = JSON.stringify([...entries.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()])
-  const bytes = Buffer.concat([HEADER, iv, cipher.getAuthTag(), encrypted])
-  if (bytes.length > MAX_SNAPSHOT_BYTES) throw new SyncError('快照超过 256 KiB。请减少同步字段或缩短文本。')
-  return bytes
+  return Buffer.concat([HEADER, iv, cipher.getAuthTag(), encrypted])
 }
 
 function isEntry(pair: unknown): pair is [string, SnapshotValue] {

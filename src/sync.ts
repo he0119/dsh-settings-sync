@@ -1,7 +1,10 @@
 import { SyncError } from './error.ts'
 import { createHmac, randomBytes } from 'node:crypto'
-import { decodeSnapshot, encodeSnapshot, scalar, validateFields } from './snapshot.ts'
-import type { fieldSelector, SnapshotKey, SnapshotValue } from './snapshot.ts'
+import { decodeSnapshot, encodeSnapshot, validateFields } from './snapshot.ts'
+import type { SnapshotKey, SnapshotValue } from './snapshot.ts'
+import { isSecretField, listSettingEntries, scalar } from './settings-fields.ts'
+import type { fieldSelector, SettingsFieldSource } from './settings-fields.ts'
+import { selectionState } from './settings-selection.ts'
 import { requireFileVersion } from './webdav.ts'
 import type { RemoteSnapshot, SnapshotTransport } from './webdav.ts'
 
@@ -11,11 +14,8 @@ type SnapshotEntries = Map<string, SnapshotValue>
 type Baseline = Map<string, SnapshotValue | undefined>
 type ActivityCheck = () => void
 
-interface SettingsForm {
-  ns: string
-  value: unknown
+interface SettingsForm extends SettingsFieldSource {
   revision: number
-  secrets?: readonly { path: readonly string[] }[]
 }
 
 export interface SettingsAccess {
@@ -27,6 +27,8 @@ export interface SettingsAccess {
 export interface ManualSyncInput {
   direction: 'push' | 'pull'
   confirmation?: string
+  scope?: 'settings' | 'credentials'
+  selection?: readonly string[]
 }
 
 export type SyncInput = ManualSyncInput | { direction: 'auto'; confirmation?: string }
@@ -47,6 +49,7 @@ interface SyncOptions {
   transport: SnapshotTransport
   key: SnapshotKey
   fields: readonly string[]
+  groupRules?: readonly string[]
   signal?: AbortSignal
   channel?: SyncChannel
   checkActive?: ActivityCheck
@@ -65,13 +68,12 @@ function readScalar(value: unknown, path: readonly string[]) {
   return scalar(value) ? value : undefined
 }
 
-function currentFields(settings: SettingsAccess, fields: readonly Field[]): CurrentField[] {
-  const forms = new Map(settings.describe({ redactSecrets: true }).map(form => [form.ns, form]))
+function currentFields(namespaces: readonly SettingsForm[], fields: readonly Field[]): CurrentField[] {
+  const forms = new Map(namespaces.map(form => [form.ns, form]))
   return fields.map(field => {
     if (field.namespace === 'settings-sync') throw new SyncError('同步插件自身的设置不能加入同步范围。')
     const form = forms.get(field.namespace)
-    const secret = form?.secrets?.some(({ path }) => path.every((part, i) => field.path[i] === part))
-    const value = secret ? undefined : readScalar(form?.value, field.path)
+    const value = form && !isSecretField(form, field.path) ? readScalar(form.value, field.path) : undefined
     if (!form || value === undefined) {
       throw new SyncError(`字段「${field.selector}」不可同步。请确认插件已启用，并选择已设置的可实时生效字段。`)
     }
@@ -97,7 +99,8 @@ async function applyFields(settings: SettingsAccess, changed: readonly CurrentFi
       applied.push(...group.map(field => field.selector))
     } catch (error) {
       const conflict = !!error && typeof error === 'object' && 'code' in error && error.code === 'SETTINGS_CONFLICT'
-      return { applied, failure: { namespace, conflict } }
+      const reason = error instanceof SyncError ? error.message : undefined
+      return { applied, failure: { namespace, conflict, reason } }
     }
   }
   return { applied }
@@ -125,7 +128,9 @@ async function autoSync(settings: SettingsAccess, local: readonly CurrentField[]
   }
   const { applied, failure } = await applyFields(settings, pull, saved, signal, checkActive)
   for (const selector of applied) baseline.set(selector, saved.get(selector))
-  if (failure) throw new SyncError(`自动下载在「${failure.namespace}」处中断，请检查本机设置。`)
+  if (failure) {
+    throw new SyncError(`自动下载在「${failure.namespace}」处中断。${failure.reason ?? '请检查本机设置。'}`)
+  }
   if (push.length) {
     signal?.throwIfAborted()
     checkActive?.()
@@ -146,23 +151,40 @@ export function createSync(settings: SettingsAccess) {
 
   function sync(options: SyncOptions & ManualSyncInput): Promise<ManualSyncResult>
   function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult>
-  async function sync({ direction, confirmation, url, username, transport, key, fields, signal, channel = 'tool',
+  async function sync({ direction, confirmation, url, username, transport, key, fields, groupRules = [], signal, channel = 'tool',
     checkActive }: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult> {
     if (!['push', 'pull', 'auto'].includes(direction)) throw new SyncError('请选择上传或下载。')
     if (running) throw new SyncError('上一轮配置同步还在运行。请等它结束后重新预览。')
     running = true
     try {
-      const selected = validateFields(fields)
+      const rules = selectionState({ fields, groupRules })
+      if (rules.invalidRules.length) {
+        throw new SyncError('同步范围中有无效的分组规则。请在同步设置中移除无效规则。')
+      }
+      const explicit = fields.length || !groupRules.length ? validateFields(fields) : []
       checkActive?.()
       const remote = await transport.read()
       signal?.throwIfAborted()
       checkActive?.()
-      const local = currentFields(settings, selected)
-      const identity = createHmac('sha256', confirmationKey).update(JSON.stringify([url, username, fields])).update(key).digest('hex')
+      const forms = settings.describe({ redactSecrets: true })
+      const identity = createHmac('sha256', confirmationKey)
+        .update(JSON.stringify([url, username, fields, groupRules])).update(key).digest('hex')
       if (identity !== target) {
         target = identity
         baseline.clear()
       }
+      let selected = explicit
+      if (groupRules.length) {
+        const names = new Set([...fields, ...listSettingEntries(forms)].filter(rules.includesField))
+        for (const name of baseline.keys()) {
+          if (!names.has(name)) baseline.delete(name)
+        }
+        if (!names.size) {
+          throw new SyncError('已保存的同步范围中没有可同步字段。请检查所选分组和排除项。')
+        }
+        selected = validateFields([...names])
+      }
+      const local = currentFields(forms, selected)
       if (!remote && direction !== 'push') {
         return { summary: '远端没有快照。请先从一台设备上传。', changed: [], applied: [] }
       }
@@ -182,7 +204,7 @@ export function createSync(settings: SettingsAccess) {
       if (!names.length) return { summary: '没有需要同步的字段。' + missingText, changed: [], applied: [] }
       if (direction === 'push') requireFileVersion(remote)
       const token = createHmac('sha256', confirmationKey)
-        .update(JSON.stringify([channel, direction, url, username, remote?.etag, local]))
+        .update(JSON.stringify([channel, direction, identity, remote?.etag, local]))
         .update(remote?.bytes ?? Buffer.alloc(0))
         .digest('hex')
       if (!confirmation) {
@@ -199,6 +221,7 @@ export function createSync(settings: SettingsAccess) {
         }
       }
       if (confirmation !== token) throw new SyncError('本机设置、远端文件或插件状态已变化。请重新预览。')
+      checkActive?.()
       if (direction === 'push') {
         for (const { selector, value } of changed) saved.set(selector, value)
         signal?.throwIfAborted()
@@ -207,11 +230,11 @@ export function createSync(settings: SettingsAccess) {
         return { summary: `已上传 ${names.length} 个字段。`, changed: names, applied: names }
       }
 
-      const { applied, failure } = await applyFields(settings, changed, saved, signal)
+      const { applied, failure } = await applyFields(settings, changed, saved, signal, checkActive)
       for (const selector of applied) baseline.set(selector, saved.get(selector))
       if (failure) {
-        const next = failure.conflict ? '本机设置已变化，请重新预览。'
-          : 'DSH 拒绝或中断了写入。请检查本机的插件版本、设置限制与配置覆盖后再预览。'
+        const next = failure.reason ?? (failure.conflict ? '本机设置已变化，请重新预览。'
+          : 'DSH 拒绝或中断了写入。请检查本机的插件版本、设置限制与配置覆盖后再预览。')
         const savedFields = applied.length ? `已保存：${applied.join('、')}。` : '尚未保存任何字段。'
         return { summary: `同步停在「${failure.namespace}」。${next}${savedFields}`, changed: names, applied }
       }

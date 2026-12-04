@@ -9,18 +9,31 @@ import { registerSyncRoute } from '../src/web.ts'
 
 test('web preview requires an authenticated route and only a fresh web confirmation can write', async t => {
   const key = Buffer.alloc(32, 7)
+  let credentialPreviews = 0
+  let credentialLists = 0
   let writes = 0
   const sync = createSync({
     describe: () => [{ ns: 'example', value: { enabled: true }, revision: 1 }],
     mutate: async () => assert.fail('push should not mutate local settings'),
   })
-  const run = (input: ManualSyncInput, signal: AbortSignal | undefined, channel: SyncChannel) => sync({
-    ...input, signal, channel, key,
-    url: 'https://example.test/snapshot.bin', fields: ['example:enabled'],
-    transport: { read: async () => null, write: async () => { writes += 1 } },
-  })
+  const run = async (input: ManualSyncInput, signal: AbortSignal | undefined, channel: SyncChannel) => {
+    if (input.scope === 'credentials') {
+      assert.deepEqual(input.selection, ['ref:EXAMPLE'])
+      credentialPreviews++
+      return { summary: 'credentials preview', changed: [], applied: [] }
+    }
+    return sync({
+      ...input, signal, channel, key,
+      url: 'https://example.test/snapshot.bin', fields: ['example:enabled'],
+      transport: { read: async () => null, write: async () => { writes += 1 } },
+    })
+  }
   const registry: { route?: SyncRoute } = {}
-  const release = registerSyncRoute({ register(value) { registry.route = value; return () => { delete registry.route } } }, run)
+  const release = registerSyncRoute({ register(value) { registry.route = value; return () => { delete registry.route } } }, run, undefined, async direction => {
+    assert.equal(direction, 'pull')
+    credentialLists++
+    return { entries: ['ref:EXAMPLE'] }
+  }, () => ({ entries: ['example:enabled'] }))
   const { route } = registry
   assert.ok(route)
   assert.equal(route.auth, 'required')
@@ -41,6 +54,23 @@ test('web preview requires an authenticated route and only a fresh web confirmat
   assert.equal((await post({ direction: 'push' }, { 'sec-fetch-site': 'cross-site' })).status, 403)
   assert.equal((await post({ direction: 'push' }, { 'x-dsh-settings-sync': '0' })).status, 403)
   assert.equal((await post({ direction: 'push', confirmation: 'invalid' })).status, 400)
+  assert.equal((await post({ direction: 'push', scope: 'invalid' })).status, 400)
+  assert.equal((await post({ direction: 'push', scope: 'credentials' })).status, 400)
+  assert.equal((await post({ direction: 'push', scope: 'credentials', selection: [] })).status, 400)
+  assert.equal((await post({ direction: 'push', scope: 'credentials', selection: [0] })).status, 400)
+  assert.equal((await post({ direction: 'push', selection: ['ref:EXAMPLE'] })).status, 400)
+  assert.equal((await post({ direction: 'pull', scope: 'credentials', action: 'list', confirmation: '0'.repeat(64) })).status, 400)
+  const list = await post({ direction: 'pull', scope: 'credentials', action: 'list' })
+  assert.equal(list.status, 200)
+  assert.equal(list.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await list.json(), { entries: ['ref:EXAMPLE'] })
+  assert.equal(credentialLists, 1)
+  const settingsList = await post({ direction: 'push', scope: 'settings', action: 'list' })
+  assert.equal(settingsList.status, 200)
+  assert.deepEqual(await settingsList.json(), { entries: ['example:enabled'] })
+  assert.equal((await post({ direction: 'pull', scope: 'settings', action: 'list' })).status, 400)
+  assert.equal((await post({ direction: 'push', scope: 'credentials', selection: ['ref:EXAMPLE'] })).status, 200)
+  assert.equal(credentialPreviews, 1)
   assert.equal((await post({ direction: 'push', padding: 'x'.repeat(1024) })).status, 400)
   assert.equal((await post({ direction: 'push' }, { 'content-type': 'text/plain' })).status, 415)
   const toolPreview = await run({ direction: 'push' }, undefined, 'tool')

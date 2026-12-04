@@ -1,11 +1,13 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { ManualSyncInput, ManualSyncResult } from './sync.ts'
 import { SyncError } from './error.ts'
+import { MAX_CREDENTIAL_SELECTION } from './credential-sync.ts'
 
 const PATH = '/api/dsh-settings-sync/run'
 const MAX_BODY_BYTES = 1024
+const MAX_CREDENTIAL_BODY_BYTES = 256 * 1024
 
-function json(res: ServerResponse, status: number, body: ManualSyncResult | { summary: string } | { error: string }) {
+function json(res: ServerResponse, status: number, body: ManualSyncResult | { summary: string } | { error: string } | { entries: string[] }) {
   if (res.destroyed) return
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -14,18 +16,18 @@ function json(res: ServerResponse, status: number, body: ManualSyncResult | { su
   res.end(JSON.stringify(body))
 }
 
-async function readJson(req: IncomingMessage, limit = MAX_BODY_BYTES): Promise<unknown> {
+async function readJson(req: IncomingMessage): Promise<{ input: unknown; size: number }> {
   let size = 0
   const chunks: Buffer[] = []
   for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
     size += chunk.length
-    if (size > limit) return undefined
+    if (size > MAX_CREDENTIAL_BODY_BYTES) return { input: undefined, size }
     chunks.push(chunk)
   }
   try {
-    return JSON.parse(Buffer.concat(chunks).toString())
+    return { input: JSON.parse(Buffer.concat(chunks).toString()) as unknown, size }
   } catch {
-    return undefined
+    return { input: undefined, size }
   }
 }
 
@@ -37,9 +39,11 @@ export interface SyncRoute {
 }
 
 export type RunWebSync = (input: ManualSyncInput, signal: AbortSignal, channel: 'web') => Promise<ManualSyncResult>
+type ListCredentials = (direction: ManualSyncInput['direction'], signal: AbortSignal) => Promise<{ entries: string[] }>
 
 export function registerSyncRoute(webServer: { register(route: SyncRoute): () => void },
-  runSync: RunWebSync, autoStatus?: () => string) {
+  runSync: RunWebSync, autoStatus?: () => string, listCredentials?: ListCredentials,
+  listSettings?: () => { entries: string[] }) {
   return webServer.register({
     kind: 'exact', path: PATH, auth: 'required',
     async handler(req, res) {
@@ -59,14 +63,29 @@ export function registerSyncRoute(webServer: { register(route: SyncRoute): () =>
       const cancellation = new AbortController()
       res.once('close', () => cancellation.abort())
       try {
-        const input = await readJson(req)
+        const { input, size } = await readJson(req)
         const direction = input && typeof input === 'object' && 'direction' in input ? input.direction : undefined
         const confirmation = input && typeof input === 'object' && 'confirmation' in input ? input.confirmation : undefined
+        const scope = input && typeof input === 'object' && 'scope' in input ? input.scope : undefined
+        const action = input && typeof input === 'object' && 'action' in input ? input.action : undefined
+        const selection = input && typeof input === 'object' && 'selection' in input ? input.selection : undefined
         if ((direction !== 'push' && direction !== 'pull') ||
+            (scope !== undefined && scope !== 'settings' && scope !== 'credentials') ||
+            (action !== undefined && action !== 'list') ||
+            (action === 'list' && (confirmation !== undefined || selection !== undefined ||
+              (scope === 'credentials' ? !listCredentials : scope !== 'settings' || !listSettings || direction !== 'push'))) ||
+            (action === undefined && scope === 'credentials' && (!Array.isArray(selection) || selection.length < 1 ||
+              selection.length > MAX_CREDENTIAL_SELECTION || !selection.every((item: unknown) => typeof item === 'string'))) ||
+            (scope !== 'credentials' && selection !== undefined) ||
+            (scope !== 'credentials' && size > MAX_BODY_BYTES) ||
             (confirmation !== undefined && (typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)))) {
           return json(res, 400, { error: '同步请求格式无效。' })
         }
-        const result = await runSync({ direction, confirmation }, cancellation.signal, 'web')
+        if (action === 'list' && scope === 'settings' && listSettings) return json(res, 200, listSettings())
+        if (action === 'list' && listCredentials) {
+          return json(res, 200, await listCredentials(direction, cancellation.signal))
+        }
+        const result = await runSync({ direction, confirmation, scope, selection: Array.isArray(selection) ? selection : undefined }, cancellation.signal, 'web')
         return json(res, 200, result)
       } catch (error) {
         if (!cancellation.signal.aborted) {
