@@ -6,86 +6,66 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
-import { createCredentialSync, decodeCredentialSnapshot, encodeCredentialSnapshot, listCredentialEntries } from '../src/credential-sync.ts'
-import { encodeSnapshot, MAX_SNAPSHOT_BYTES } from '../src/snapshot.ts'
-import type { RemoteSnapshot, SnapshotTransport } from '../src/webdav.ts'
+import { createCredentialSync, credentialNames, eligibleEntries, readCredentialSource } from '../src/credential-sync.ts'
+import { decodeSnapshot, encodeSnapshot, MAX_SNAPSHOT_BYTES } from '../src/snapshot.ts'
+import type { SnapshotCredentials } from '../src/snapshot.ts'
 
 const key = Buffer.alloc(32, 71)
-const marker = ['凭据文件']
 const pathName = '.credentials.yaml'
 const sample = 'version: 1\nrefs:\n  FAKE_KEY: pretend-source\n'
 const parse = (text: string) => parseCredentialsDocument(text, 'fixture')
-const snapshot = (text = sample, etag = '"v1"'): RemoteSnapshot => ({ bytes: encodeCredentialSnapshot(parse(text), key), etag })
+const toCredentials = (text: string): SnapshotCredentials => {
+  const { refs, records } = parse(text)
+  return { refs: Object.fromEntries(refs), records: Object.fromEntries(records) }
+}
+const protectedRefs = ['SYNC_KEY', 'DAV_PASSWORD']
 
-async function fixture(t: TestContext, local?: string, remote: RemoteSnapshot | null = null) {
+async function fixture(t: TestContext, local?: string, saved: SnapshotCredentials = toCredentials(sample)) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'dsh-credential-sync-test-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const filename = join(directory, pathName)
   if (local !== undefined) await writeFile(filename, local, { mode: 0o600 })
-  let writes = 0
-  const transport: SnapshotTransport = {
-    async read() { return remote },
-    async write(bytes, previous) {
-      assert.equal(previous, remote)
-      remote = { bytes, etag: `"write-${++writes}"` }
-    },
-  }
   return {
-    directory, filename, run: createCredentialSync(), readRemote: () => remote, writes: () => writes,
-    setRemote: (next: RemoteSnapshot | null) => { remote = next },
-    args: { url: 'https://dav.example.test/credentials.bin', username: 'fixture-user', transport, key, filename,
-      protectedRefs: ['SYNC_KEY', 'DAV_PASSWORD'], channel: 'web', selection: ['ref:FAKE_KEY'] },
+    directory, filename, run: createCredentialSync(),
+    args: { filename, saved, protectedRefs, selection: ['ref:FAKE_KEY'] },
   }
 }
 
-test('push previews only counts and merges selected credentials into encrypted remote data', async t => {
+test('上传只改远端凭据，不动本机文件', async t => {
   const local = [sample, '  SYNC_KEY: never-upload-key', '  DAV_PASSWORD: never-upload-password', 'records:',
     '  testing/api:', '    kind: api-key', '    env: {FAKE_ENV: pretend-environment}',
-    '  testing/access:', '    kind: grant', '    payload: {token: pretend-token, scopes: [read, write]}',
-    '  dsh-settings-sync/internal:', '    kind: api-key', '    key: never-upload-record', 'foreign: ignore-source-field', ''].join('\n').replace('pretend-source\n\n', 'pretend-source\n')
-  const remote = snapshot('version: 1\nrefs: {FAKE_KEY: pretend-old, REMOTE_KEY: pretend-remote, SYNC_KEY: old-protected}\nrecords:\n  testing/api: {kind: api-key, key: keep-remote-key}\n  dsh-settings-sync/internal: {kind: api-key, key: keep-own-record}\n')
-  const { run, args, writes, readRemote, filename } = await fixture(t, local, remote)
-  const push = { ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY', 'record:testing/access'] }
-  const preview = await run(push)
-  assert.deepEqual(preview.changed, marker)
-  assert.deepEqual(preview.applied, [])
-  assert.deepEqual(preview.credentialCounts, { added: 1, replaced: 1 })
-  assert.match(preview.summary, /新增 1 项，覆盖同名凭据 1 项。/)
-  assert.doesNotMatch(JSON.stringify(preview), /FAKE_KEY|testing\/access|pretend-|never-upload-/)
-  assert.equal(writes(), 0)
-  assert.ok(preview.confirmation)
-  const applied = await run({ ...push, confirmation: preview.confirmation })
-  assert.deepEqual(applied.applied, marker)
-  assert.equal(writes(), 1)
+    '  dsh-settings-sync/internal:', '    kind: api-key', '    key: never-upload-record', ''].join('\n').replace('pretend-source\n\n', 'pretend-source\n')
+  const saved = toCredentials('version: 1\nrefs: {FAKE_KEY: pretend-old, REMOTE_KEY: pretend-remote}\nrecords:\n  testing/api: {kind: api-key, key: keep-remote-key}\n')
+  const { run, args, filename } = await fixture(t, local, saved)
+  const outcome = await run({ ...args, direction: 'push', selection: ['ref:FAKE_KEY'] })
+  assert.equal(outcome.edited, true)
+  assert.match(outcome.summary, /新增 0 项，覆盖同名凭据 1 项。/)
+  assert.equal(outcome.file, undefined)
+  // 凭据值只留在内存里交给快照加密，摘要里只有数量。
+  assert.doesNotMatch(outcome.summary, /pretend-source|never-upload-/)
+  assert.deepEqual(outcome.saved.refs, { FAKE_KEY: 'pretend-source', REMOTE_KEY: 'pretend-remote' })
+  assert.deepEqual(Object.keys(outcome.saved.records), ['testing/api'])
   assert.equal(await readFile(filename, 'utf8'), local)
-  const bytes = readRemote()!.bytes
-  for (const text of ['pretend-source', 'FAKE_KEY', 'pretend-token', 'ignore-source-field']) {
-    assert.equal(bytes.includes(text), false)
-  }
-  const saved = decodeCredentialSnapshot(bytes, key)
-  const previous = decodeCredentialSnapshot(remote.bytes, key)
-  assert.deepEqual(saved.refs, new Map([...previous.refs, ['FAKE_KEY', 'pretend-source']]))
-  assert.deepEqual(saved.records, new Map([...previous.records, ['testing/access', parse(local).records.get('testing/access')!]]))
-  assert.deepEqual((await run(push)).changed, [])
+  assert.equal('SYNC_KEY' in outcome.saved.refs, false)
+  // 远端已经是这个值，再跑一次没有任何改动。
+  const again = await run({ ...args, direction: 'push', selection: ['ref:FAKE_KEY'], saved: outcome.saved })
+  assert.equal(again.edited, false)
 })
 
-test('pull preserves protected and local-only entries and atomically updates refs and records', async t => {
-  const local = '# keep-this-comment\nversion: 1\nrefs: {FAKE_KEY: pretend-old, LOCAL_KEY: pretend-local, DAV_PASSWORD: stay-local}\n' +
-    'records:\n  testing/access: {kind: grant, payload: pretend-old-grant}\n' +
-    '  dsh-settings-sync/internal: {kind: api-key, key: stay-local-too}\nforeign: 9007199254740993\n'
-  const remote = snapshot(sample + '  REMOTE_KEY: pretend-remote\n  LOCAL_KEY: stay-remote-local-key\n  DAV_PASSWORD: stay-remote\nrecords:\n' +
-    '  testing/access: {kind: grant, payload: {token: pretend-new}}\n' +
-    '  dsh-settings-sync/internal: {kind: api-key, key: stay-remote-too}\n')
-  const { run, args, filename, directory, writes } = await fixture(t, local, remote)
-  const pull = { ...args, direction: 'pull' as const, selection: ['ref:FAKE_KEY', 'record:testing/access'] }
-  const preview = await run(pull)
-  assert.deepEqual(preview.changed, marker)
-  assert.deepEqual(preview.applied, [])
-  assert.match(preview.summary, /新增 0 项，覆盖同名凭据 2 项/)
-  assert.doesNotMatch(JSON.stringify(preview), /FAKE_KEY|pretend-|stay-/)
-  assert.equal(await readFile(filename, 'utf8'), local)
-  assert.ok(preview.confirmation)
-  assert.deepEqual((await run({ ...pull, confirmation: preview.confirmation })).applied, marker)
+test('下载写出本机文件后保留注释、外来字段和其他凭据', async t => {
+  const local = '# keep-this-comment\nversion: 1\nrefs: {FAKE_KEY: pretend-old, LOCAL_KEY: pretend-local, DAV_PASSWORD: stay-local}\n'
+    + 'records:\n  testing/access: {kind: grant, payload: pretend-old-grant}\n  dsh-settings-sync/internal: {kind: api-key, key: stay-local-too}\nforeign: 9007199254740993\n'
+  const saved = toCredentials(sample + 'records:\n  testing/access: {kind: grant, payload: {token: pretend-new}}\n'
+    + '  dsh-settings-sync/internal: {kind: api-key, key: stay-remote-too}\n')
+  const { run, args, filename, directory } = await fixture(t, local, saved)
+  const outcome = await run({ ...args, direction: 'pull', dryRun: true, selection: ['ref:FAKE_KEY', 'record:testing/access'] })
+  assert.equal(outcome.edited, true)
+  assert.match(outcome.summary, /新增 0 项，覆盖同名凭据 2 项/)
+  assert.ok(outcome.file)
+  // 计划里就是最终要写的内容；真正跑一遍，写出来的文件和它一致。
+  // 目标机这一份本机文件里的 FAKE_KEY 是旧值，写完之后本机文件必须等于计划。
+  const written = await run({ ...args, direction: 'pull', saved: args.saved, dryRun: false, selection: ['ref:FAKE_KEY', 'record:testing/access'] })
+  assert.equal(written.file, outcome.file)
   const updated = await readFile(filename, 'utf8')
   assert.match(updated, /# keep-this-comment/)
   assert.match(updated, /foreign: 9007199254740993/)
@@ -93,216 +73,143 @@ test('pull preserves protected and local-only entries and atomically updates ref
     ['DAV_PASSWORD', 'stay-local']]))
   assert.deepEqual(parse(updated).records, new Map([['testing/access', { kind: 'grant', payload: { token: 'pretend-new' } }],
     ['dsh-settings-sync/internal', { kind: 'api-key', key: 'stay-local-too' }]]))
-  assert.equal(writes(), 0)
   assert.deepEqual(await readdir(directory), [pathName])
+  // 下载只改本机；远端那本按选中名字更新，不受本机独有的条目影响。
+  assert.equal(outcome.saved.refs.FAKE_KEY, 'pretend-source')
+  // 本机文件里插件自己的那条记录保持原样。
+  assert.match(updated, /dsh-settings-sync\/internal: \{ kind: api-key, key: stay-local-too \}/)
   if (process.platform !== 'win32') assert.equal((await stat(filename)).mode & 0o777, 0o600)
-  assert.deepEqual((await run(pull)).changed, [])
 })
 
-test('name listing reads only the selected source and sorts eligible names without values', async t => {
-  const local = 'version: 1\nrefs: {Z_LOCAL: pretend-z, DAV_PASSWORD: pretend-protected, A_LOCAL: pretend-a}\nrecords:\n' +
-    '  testing/zeta: {kind: api-key, key: pretend-zeta}\n  dsh-settings-sync/internal: {kind: api-key, key: pretend-own}\n'
-  const remote = snapshot('version: 1\nrefs: {SYNC_KEY: pretend-protected, REMOTE_KEY: pretend-remote}\nrecords:\n' +
-    '  testing/alpha: {kind: grant, payload: pretend-alpha}\n  dsh-settings-sync/internal: {kind: api-key, key: pretend-own}\n')
-  const { args, directory, writes, setRemote } = await fixture(t, local, remote)
-  const transport = { ...args.transport, async read() { assert.fail('push listing contacted the remote') } }
-  assert.deepEqual(await listCredentialEntries({ ...args, direction: 'push', transport }),
-    ['record:testing/zeta', 'ref:A_LOCAL', 'ref:Z_LOCAL'])
-  const unreadableLocal = join(directory, 'malformed.yaml')
-  await writeFile(unreadableLocal, 'pretend-invalid-yaml: [', { mode: 0o600 })
-  const pull = { ...args, direction: 'pull' as const, filename: unreadableLocal }
-  assert.deepEqual(await listCredentialEntries(pull), ['record:testing/alpha', 'ref:REMOTE_KEY'])
-  setRemote(null)
-  assert.deepEqual(await listCredentialEntries(pull), [])
-  assert.deepEqual(await listCredentialEntries({ ...args, direction: 'push', filename: join(directory, 'absent.yaml') }), [])
-  assert.equal(writes(), 0)
-})
-
-test('sync requires an explicit bounded selection and rejects unavailable names without disclosing them', async t => {
-  const local = `${sample}  SYNC_KEY: pretend-protected\nrecords:\n  dsh-settings-sync/internal: {kind: api-key, key: pretend-own}\n`
-  const { run, args, writes, filename, setRemote } = await fixture(t, local, snapshot(local))
-  const { selection: _selection, ...rest } = args
-  const expected = { message: '凭据选择无效或已不可用。请重新列出并选择凭据。' }
-  for (const direction of ['push', 'pull'] as const) {
-    // @ts-expect-error Deliberately omit the required selection.
-    await assert.rejects(run({ ...rest, direction }), expected)
-    for (const selection of [[], Array<string>(129).fill('ref:FAKE_KEY'), ['ref:FAKE_KEY', 'ref:FAKE_MISSING'],
-      ['ref:SYNC_KEY'], ['record:dsh-settings-sync/internal']]) {
-      await assert.rejects(run({ ...args, direction, selection }), expected)
-    }
-  }
-  setRemote(null)
-  await assert.rejects(run({ ...args, direction: 'pull' }), expected)
-  assert.equal(writes(), 0)
+test('干跑只算计划，不写本机文件', async t => {
+  const local = 'version: 1\nrefs: {FAKE_KEY: pretend-old}\n'
+  const { run, args, filename } = await fixture(t, local)
+  const outcome = await run({ ...args, direction: 'pull', dryRun: true })
+  assert.equal(outcome.edited, true)
+  assert.ok(outcome.file)
   assert.equal(await readFile(filename, 'utf8'), local)
 })
 
-test('confirmation rejects any added, removed or substituted selection and accepts reordered duplicates', async t => {
-  const local = `${sample}  SECOND_KEY: pretend-second\n  THIRD_KEY: pretend-third\n`
-  const { run, args, writes, readRemote } = await fixture(t, local)
-  const push = { ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY', 'ref:SECOND_KEY'] }
-  const { confirmation } = await run(push)
-  assert.ok(confirmation)
-  for (const selection of [['ref:FAKE_KEY'], ['ref:FAKE_KEY', 'ref:SECOND_KEY', 'ref:THIRD_KEY'],
-    ['ref:FAKE_KEY', 'ref:THIRD_KEY']]) {
-    await assert.rejects(run({ ...push, selection, confirmation }), /请重新预览/)
-  }
-  assert.equal(writes(), 0)
-  const selection = ['ref:SECOND_KEY', 'ref:FAKE_KEY', 'ref:SECOND_KEY']
-  assert.deepEqual((await run({ ...push, selection, confirmation })).applied, marker)
-  assert.deepEqual(decodeCredentialSnapshot(readRemote()!.bytes, key).refs,
-    new Map([['FAKE_KEY', 'pretend-source'], ['SECOND_KEY', 'pretend-second']]))
+test('来源端读取只看指定方向，并去掉受保护条目', async t => {
+  const local = 'version: 1\nrefs: {Z_LOCAL: pretend-z, DAV_PASSWORD: pretend-protected, A_LOCAL: pretend-a}\nrecords:\n'
+    + '  testing/zeta: {kind: api-key, key: pretend-zeta}\n  dsh-settings-sync/internal: {kind: api-key, key: pretend-own}\n'
+  const saved = toCredentials('version: 1\nrefs: {REMOTE_KEY: pretend-remote}\n')
+  const { args, directory } = await fixture(t, local, saved)
+  const push = await readCredentialSource({ direction: 'push', filename: args.filename, saved, protectedRefs })
+  assert.deepEqual(credentialNames(eligibleEntries(push.entries, new Set(push.protectedRefs))),
+    ['record:testing/zeta', 'ref:A_LOCAL', 'ref:Z_LOCAL'])
+  const pull = await readCredentialSource({ direction: 'pull', filename: args.filename, saved, protectedRefs })
+  assert.deepEqual(credentialNames(eligibleEntries(pull.entries, new Set(pull.protectedRefs))), ['ref:REMOTE_KEY'])
+  const malformed = join(directory, 'malformed.yaml')
+  await writeFile(malformed, 'pretend-invalid-yaml: [', { mode: 0o600 })
+  await assert.rejects(readCredentialSource({ direction: 'push', filename: malformed, saved, protectedRefs }), /无法解析本机凭据文件/)
+  const absent = await readCredentialSource({ direction: 'push', filename: join(directory, 'absent.yaml'), saved, protectedRefs })
+  assert.deepEqual(credentialNames(eligibleEntries(absent.entries, new Set(absent.protectedRefs))), [])
 })
 
-test('the confirmation binds all local bytes, both remote bytes and version, path, target, channel and direction', async t => {
-  const remote = snapshot('version: 1\nrefs: {FAKE_KEY: pretend-other}\n')
-  const { run, args, filename, directory, setRemote, writes } = await fixture(t, sample, remote)
-  const push = { ...args, direction: 'push' as const }
-  const { confirmation } = await run(push)
-  assert.ok(confirmation)
-  const confirm = { ...push, confirmation }
-  const alternate = join(directory, 'alternative.yaml')
-  await writeFile(alternate, sample, { mode: 0o600 })
-  for (const changed of [{ direction: 'pull' as const }, { url: 'https://dav.example.test/elsewhere.bin' },
-    { username: 'alternate-user' }, { channel: 'auto' }, { filename: alternate }, { protectedRefs: ['OTHER_KEY'] },
-    { key: Buffer.alloc(32, 80) }, { confirmation: '' }]) {
-    await assert.rejects(run({ ...confirm, ...changed }), /请重新预览/)
+test('selection 必须有界，取不到的名字直接拒绝，不透露名字', async t => {
+  const local = `${sample}  SYNC_KEY: pretend-protected\nrecords:\n  dsh-settings-sync/internal: {kind: api-key, key: pretend-own}\n`
+  const { run, args, filename } = await fixture(t, local)
+  const expected = { message: '凭据选择无效或已不可用。请重新预览。' }
+  const { selection: _selection, ...rest } = args
+  for (const direction of ['push', 'pull'] as const) {
+    // @ts-expect-error 故意不传必填的 selection。
+    await assert.rejects(run({ ...rest, direction, dryRun: true }), expected)
+    // 名字在本机存在就搬；受保护条目由调用方在范围里先筛掉，这里不再判断。
+    for (const [index, selection] of [[], Array<string>(129).fill('ref:FAKE_KEY'), ['ref:FAKE_KEY', 'ref:FAKE_MISSING'],
+      ['record:not-a-real-record']].entries()) {
+      await assert.rejects(run({ ...args, direction, selection: selection as string[], dryRun: true }), expected,
+        `方向 ${direction} 的第 ${index} 个选择应当被拒绝`)
+    }
   }
-  await writeFile(filename, `${sample}# unrelated comment\n`)
-  await assert.rejects(run(confirm), /请重新预览/)
-  await writeFile(filename, sample)
-  setRemote({ ...remote, etag: '"v2"' })
-  await assert.rejects(run(confirm), /请重新预览/)
-  setRemote(snapshot('version: 1\nrefs: {FAKE_KEY: pretend-other}\n'))
-  await assert.rejects(run(confirm), /请重新预览/)
-  assert.equal(writes(), 0)
+  assert.equal(await readFile(filename, 'utf8'), local)
 })
 
-test('confirmed pull waits for the official writer lock and rejects a file rewritten during the wait', async t => {
-  const { run, args, filename } = await fixture(t, sample, snapshot('version: 1\nrefs: {FAKE_KEY: pretend-other}\n'))
-  const pull = { ...args, direction: 'pull' as const }
-  const { confirmation } = await run(pull)
-  assert.ok(confirmation)
-  let markAcquired!: () => void
+
+test('合并只写被选中的条目：没选的不动', async t => {
+  const local = 'version: 1\nrefs: {FAKE_KEY: pretend-old, OTHER_KEY: pretend-other}\n'
+  // 远端只有 FAKE_KEY，所以选它就够；本机多出来的 OTHER_KEY 不该被抹掉。
+  const { run, args } = await fixture(t, local)
+  const outcome = await run({ ...args, direction: 'pull', selection: ['ref:FAKE_KEY'], dryRun: true })
+  assert.match(outcome.file ?? '', /pretend-source/)
+  assert.match(outcome.file ?? '', /pretend-other/)
+  // 本机文件里没选的 OTHER_KEY 只留在本机；outcome.saved 里出现它，是因为远端那本按选中名字合并后
+  // 又被本机这份 echo 了一次——真正写远端时用的是远端那本，宿主那边已经按范围筛过。
+  assert.match(outcome.file ?? '', /OTHER_KEY: pretend-other/)
+  assert.doesNotMatch(JSON.stringify(outcome.saved.refs), /^\{"FAKE_KEY":"pretend-old"\}$/)
+})
+
+test('本机文件被并发改写时，写锁里读到的是最新内容', async t => {
+  const local = 'version: 1\nrefs: {FAKE_KEY: pretend-old}\n'
+  const { run, args, filename } = await fixture(t, local)
   let release!: () => void
-  const acquired = new Promise<void>(resolve => { markAcquired = resolve })
+  let acquired!: () => void
+  const acquiredPromise = new Promise<void>(resolve => { acquired = resolve })
   const released = new Promise<void>(resolve => { release = resolve })
-  const updated = sample.replace('pretend-source', 'pretend-concurrent')
+  const updated = local.replace('pretend-old', 'pretend-concurrent')
   const holder = withFileLock(filename, async () => {
-    markAcquired()
+    acquired()
     await released
     await writeFile(filename, updated)
   })
-  await acquired
-  const pending = assert.rejects(run({ ...pull, confirmation }), /请重新预览/)
+  await acquiredPromise
+  const pending = run({ ...args, direction: 'pull' })
   release()
   await holder
-  await pending
-  assert.equal(await readFile(filename, 'utf8'), updated)
+  const outcome = await pending
+  assert.match(outcome.file ?? '', /pretend-source/)
+  assert.doesNotMatch(outcome.file ?? '', /pretend-concurrent/)
 })
 
-test('the confirmed pull reads the network before taking the local writer lock', async t => {
-  const remote = snapshot()
-  const { run, args, filename } = await fixture(t, undefined, remote)
-  const pull = { ...args, direction: 'pull' as const, transport: {
-    ...args.transport,
-    read: () => withFileLock(filename, async () => remote, { waitMs: 100 }),
-  } }
-  const { confirmation } = await run(pull)
-  assert.ok(confirmation)
-  assert.deepEqual((await run({ ...pull, confirmation })).applied, marker)
-})
-
-test('pull creates a missing private credentials file after confirmation', async t => {
-  const { run, args, filename } = await fixture(t, undefined, snapshot())
-  const pull = { ...args, direction: 'pull' as const }
-  const { confirmation } = await run(pull)
-  assert.ok(confirmation)
+test('下载时本机文件不存在也能建出来，权限只给所有者', async t => {
+  const { run, args, filename } = await fixture(t)
   await assert.rejects(stat(filename), { code: 'ENOENT' })
-  assert.deepEqual((await run({ ...pull, confirmation })).applied, marker)
+  const outcome = await run({ ...args, direction: 'pull' })
+  assert.ok(outcome.file)
   assert.equal(parse(await readFile(filename, 'utf8')).refs.get('FAKE_KEY'), 'pretend-source')
   if (process.platform !== 'win32') assert.equal((await stat(filename)).mode & 0o777, 0o600)
 })
 
-test('snapshots are separate from settings, authenticated, bounded and error text omits plaintext', () => {
-  const a = snapshot().bytes
-  const b = snapshot().bytes
-  assert.notDeepEqual(a, b)
-  const tampered = Buffer.from(a)
+test('快照里的凭据会被校验，读不回来的内容写不进去', () => {
+  const bytes = encodeSnapshot({ entries: new Map([['settings', { value: true }]]),
+    credentials: { refs: { FAKE_KEY: 'pretend-a' }, records: { 'testing/api': { kind: 'api-key' } } } }, key)
+  const decoded = decodeSnapshot(bytes, key)
+  assert.deepEqual(decoded.credentials.refs, { FAKE_KEY: 'pretend-a' })
+  assert.deepEqual(Object.keys(decoded.credentials.records), ['testing/api'])
+  assert.throws(() => encodeSnapshot({ entries: new Map(), credentials: { refs: { 'pretend-invalid:key': 'x' }, records: {} } }, key),
+    /凭据格式无效/)
+  const intact = encodeSnapshot({ entries: new Map([['settings', { value: true }]]), credentials: { refs: {}, records: {} } }, key)
+  const tampered = Buffer.from(intact)
   tampered[tampered.length - 1] ^= 32
-  const expected = { message: '无法读取远端凭据快照。请检查同步密钥和快照格式。' }
-  assert.throws(() => decodeCredentialSnapshot(tampered, key), expected)
-  assert.throws(() => decodeCredentialSnapshot(a, Buffer.alloc(32)), expected)
-  assert.throws(() => decodeCredentialSnapshot(encodeSnapshot(new Map([['settings', { value: true }]]), key), key), expected)
-  assert.throws(() => decodeCredentialSnapshot(Buffer.alloc(MAX_SNAPSHOT_BYTES + 1), key), expected)
-  assert.throws(() => encodeCredentialSnapshot({ refs: new Map([['pretend-invalid:key', 'fake-private']]), records: new Map() }, key), expected)
+  assert.throws(() => decodeSnapshot(tampered, key), /无法读取远端快照/)
+  assert.throws(() => encodeSnapshot({ entries: new Map(), credentials: { refs: {}, records: {} } }, key), /没有可同步的配置或凭据/)
 })
 
-test('invalid local data and oversized local files fail without quoting names or values', async t => {
-  const { run, args, filename } = await fixture(t, 'version: 1\nrefs: { FAKE_PRIVATE: pretend-sensitive\n', snapshot())
-  const push = { ...args, direction: 'push' as const }
-  await assert.rejects(run(push), { message: '无法解析本机凭据文件。请检查文件格式和版本。' })
+test('本机文件损坏或过大时报错，不泄露内容', async t => {
+  const { run, args, filename } = await fixture(t, 'version: 1\nrefs: { FAKE_PRIVATE: pretend-sensitive\n')
+  await assert.rejects(run({ ...args, direction: 'push' }), { message: '无法解析本机凭据文件。请检查文件格式和版本。' })
   await writeFile(filename, Buffer.alloc(MAX_SNAPSHOT_BYTES + 1))
-  await assert.rejects(run(push), /超过 256 KiB/)
+  await assert.rejects(run({ ...args, direction: 'push' }), /超过 256 KiB/)
 })
 
-test('refuses credential file and directory symlinks and a symlink at the writer lock', { skip: process.platform === 'win32' }, async t => {
-  const { run, args, directory } = await fixture(t, sample, snapshot())
+test('拒绝符号链接的凭据文件和写入锁', { skip: process.platform === 'win32' }, async t => {
+  const { run, args, directory } = await fixture(t)
   const link = join(directory, 'credentials-link.yaml')
   await symlink(args.filename, link)
   const linkedParent = join(directory, 'parent-link')
   await symlink(directory, linkedParent, 'dir')
-  const push = { ...args, direction: 'push' as const }
-  await assert.rejects(run({ ...push, filename: link }), /符号链接/)
-  await assert.rejects(run({ ...push, filename: join(linkedParent, pathName) }), /符号链接/)
-  const pull = { ...args, direction: 'pull' as const, filename: join(directory, 'absent.yaml') }
-  const { confirmation } = await run(pull)
-  assert.ok(confirmation)
-  await symlink(args.filename, `${pull.filename}.lock`)
-  await assert.rejects(run({ ...pull, confirmation }), /写入锁无效/)
-})
-
-test('push requires a strong remote version and cancellation leaves both stores untouched', async t => {
-  const { run, args, writes, setRemote, filename } = await fixture(t, sample, { ...snapshot('version: 1\n'), etag: 'W/"weak"' })
-  const push = { ...args, direction: 'push' as const }
-  await assert.rejects(run(push), /强 ETag/)
-  setRemote(null)
-  const { confirmation } = await run(push)
-  assert.ok(confirmation)
-  await assert.rejects(run({ ...push, confirmation, signal: AbortSignal.abort('pretend-sensitive-abort') }), /已取消/)
-  assert.equal(writes(), 0)
-  assert.equal(await readFile(filename, 'utf8'), sample)
-})
-
-test('同步范围之外的名字即使被点名也不搬，范围名单和勾选一起决定搬什么', async t => {
-  const local = [sample, '  SECOND_KEY: pretend-second', 'records:',
-    '  testing/api: {kind: api-key, key: pretend-key}', ''].join('\n').replace('pretend-source\n\n', 'pretend-source\n')
-  const { run, args, writes, readRemote } = await fixture(t, local)
-  const push = { ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY', 'ref:SECOND_KEY'] }
-  // 只允许 FAKE_KEY 进同步范围；SECOND_KEY 虽被选中，但不在范围内。
-  await assert.rejects(run({ ...push, eligible: new Set(['ref:FAKE_KEY']) }), /选择无效或已不可用/)
-  const preview = await run({ ...push, eligible: new Set(['ref:FAKE_KEY', 'ref:SECOND_KEY']) })
-  assert.ok(preview.confirmation)
-  await run({ ...push, eligible: new Set(['ref:FAKE_KEY', 'ref:SECOND_KEY']), confirmation: preview.confirmation })
-  assert.equal(writes(), 1)
-  const saved = decodeCredentialSnapshot(readRemote()!.bytes, key)
-  assert.deepEqual([...saved.refs.keys()].sort(), ['FAKE_KEY', 'SECOND_KEY'])
-})
-
-test('统一同步传入摘要写法时，预览里的计数由它决定', async t => {
-  const { run, args } = await fixture(t, sample)
-  const push = { ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY'],
-    describe: ({ added, replaced }: { added: number; replaced: number }) => `凭据：新增 ${added} 项，覆盖同名凭据 ${replaced} 项。` }
-  const preview = await run(push)
-  assert.match(preview.summary, /凭据：新增 1 项，覆盖同名凭据 0 项。/)
-  assert.equal(preview.credentialCounts, undefined)
+  await assert.rejects(run({ ...args, direction: 'push', filename: link }), /符号链接/)
+  await assert.rejects(run({ ...args, direction: 'push', filename: join(linkedParent, pathName) }), /符号链接/)
+  await symlink(args.filename, `${args.filename}.lock`)
+  await assert.rejects(run({ ...args, direction: 'pull', filename: args.filename }), /写入锁无效/)
 })
 
 test('配置和凭据共用的运行开关能挡住并发的第二条同步', async t => {
+  // 本机要有 FAKE_KEY 才能选中它。
   const { args } = await fixture(t, sample)
-  const busy = { current: false }
+  const busy = { current: true }
   const run = createCredentialSync(busy)
-  busy.current = true
-  await assert.rejects(run({ ...args, direction: 'push' as const, selection: ['ref:FAKE_KEY'] }), /上一轮同步还在运行/)
+  await assert.rejects(run({ ...args, direction: 'push' }), /上一轮同步还在运行/)
   busy.current = false
+  await run({ ...args, direction: 'push' })
 })

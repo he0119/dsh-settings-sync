@@ -3,8 +3,8 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { deepEqual, diffConfig, displayValue, flattenConfig, mergeConfig, setPath } from './patch-view.ts'
 import type { PatchConfig, PatchValue } from './patch-view.ts'
 import { nodeId } from './local-only.ts'
-import { decodeSnapshot, encodeSnapshot } from './snapshot.ts'
-import type { SnapshotKey } from './snapshot.ts'
+import { decodeSnapshot, emptyCredentials, encodeSnapshot } from './snapshot.ts'
+import type { SnapshotCredentials, SnapshotKey } from './snapshot.ts'
 import { requireFileVersion } from './webdav.ts'
 import type { RemoteSnapshot, SnapshotTransport } from './webdav.ts'
 
@@ -51,10 +51,19 @@ export interface SyncOptions {
   signal?: AbortSignal
   channel?: SyncChannel
   checkActive?: () => void
-  /** 凭据那一半：给了就一并预览、确认和写入；自动同步不传。 */
-  credentials?: (input: { confirmation?: string; signal?: AbortSignal; changed: string[] }) => Promise<ManualSyncResult | null>
+  /** 凭据那一半：给了就一起进预览和确认，凭据和配置写进同一份加密快照；自动同步不传。 */
+  credentials?: (input: { direction: 'push' | 'pull'; signal?: AbortSignal; dryRun: boolean }) => Promise<CredentialPlan | null>
   /** 自动同步只用来提示还有凭据没处理，不出内容。 */
   pendingCredentials?: () => Promise<string[]>
+}
+
+/** 凭据那一半交回来的东西：要不要动、动完之后的快照凭据，以及给人看的一句话。 */
+export interface CredentialPlan {
+  summary: string
+  /** 这次要不要真的动凭据。 */
+  edited: boolean
+  /** 远端快照里的凭据。 */
+  saved: SnapshotCredentials
 }
 
 interface EntryChange {
@@ -64,6 +73,8 @@ interface EntryChange {
   after: PatchValue | undefined
 }
 
+/** 预览与结果里代表「凭据」这一项的名字。 */
+const FILE_MARKER = '凭据文件'
 const identity = (config: PatchConfig) => config
 const BASELINE_SEP = '\u001f'
 const MAX_PREVIEW_LINES = 20
@@ -78,26 +89,29 @@ function filterAll(entries: ReadonlyMap<string, PatchConfig>, filter: Filter) {
 }
 
 
-/** 凭据预览里有没有真的要搬的东西。 */
-function hasCredentialWork(preview: ManualSyncResult) {
-  return preview.changed.length > 0
-}
 
 /** 配置与凭据各自的确认值拼成一个：任何一半变了，整体都对不上。 */
-function combinedConfirmation(settings: string, credentials: string | undefined) {
-  if (credentials === undefined) return settings
-  return createHmac('sha256', settings).update(credentials).digest('hex')
+function combinedConfirmation(settings: string, credentials: string) {
+  return credentials ? createHmac('sha256', settings).update(credentials).digest('hex') : settings
 }
 
-/** 配置结果接上凭据那一半的摘要、改动与写入结果。 */
-function withCredentials(settings: ManualSyncResult, credentials: ManualSyncResult | null): ManualSyncResult {
-  if (credentials === null || credentials.changed.length === 0) return settings
+/** 凭据那一半给出的计划要不要真的动：换过内容，或者要写本机文件。 */
+function credentialWorkOf(plan: { summary: string; edited?: boolean } | null) {
+  return plan !== null && plan.edited === true
+}
+
+
+/** 没传凭据那一半时不追加任何东西。 */
+function withCredentialsPart(settings: ManualSyncResult, credentials: Partial<ManualSyncResult> | null): ManualSyncResult {
+  if (credentials === null) return settings
+  const separator = settings.summary.endsWith('\n') ? '' : '\n'
   return {
-    summary: `${settings.summary}${settings.summary.endsWith('\n') ? '' : '\n'}${credentials.summary}`,
-    changed: [...settings.changed, ...credentials.changed],
-    applied: [...settings.applied, ...credentials.applied],
+    summary: `${settings.summary}${separator}${credentials.summary ?? ''}`,
+    changed: [...settings.changed, ...credentials.changed ?? []],
+    applied: [...settings.applied, ...credentials.applied ?? []],
   }
 }
+const withCredentials = withCredentialsPart
 
 function changeId({ id, path }: EntryChange) {
   return nodeId([id, ...path])
@@ -171,7 +185,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
   async function autoSync(rawLocal: ReadonlyMap<string, PatchConfig>,
     local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>,
     transport: SnapshotTransport, snapshot: RemoteSnapshot | null, key: SnapshotKey,
-    signal?: AbortSignal, checkActive?: () => void): Promise<AutoSyncResult> {
+    signal?: AbortSignal, checkActive?: () => void, credentials: SnapshotCredentials = emptyCredentials()): Promise<AutoSyncResult> {
     const push: EntryChange[] = []
     const pull: EntryChange[] = []
     const conflicts: string[] = []
@@ -208,7 +222,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       for (const [id, config] of overlayFor(push)) {
         merged.set(id, mergeConfig(remote.get(id) ?? {}, config) as PatchConfig)
       }
-      await transport.write(encodeSnapshot(merged, key), snapshot)
+      // 自动同步只搬配置，快照里的凭据原样带过去。
+      await transport.write(encodeSnapshot({ entries: merged, credentials }, key), snapshot)
       for (const change of push) if (change.after !== undefined) baseline.set(fullKey(change.id, change.path.join(BASELINE_SEP)), change.after)
     }
     const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_PREVIEW_LINES).join('、')}${conflicts.length > MAX_PREVIEW_LINES ? ' 等' : ''}。` : ''
@@ -229,7 +244,10 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       const local = filterAll(rawLocal, filter)
       const remote = await transport.read()
       signal?.throwIfAborted()
-      const saved = remote ? filterAll(decodeSnapshot(remote.bytes, key), filter) : new Map<string, PatchConfig>()
+      const decoded = remote ? decodeSnapshot(remote.bytes, key) : undefined
+      const filtered = decoded ? filterAll(decoded.entries, filter) : new Map<string, PatchConfig>()
+      const savedCredentials = decoded?.credentials ?? emptyCredentials()
+      const saved = filtered
       const scope = createHmac('sha256', confirmationSecret)
         .update(JSON.stringify([url, username, localOnly])).update(key).digest('hex')
       if (scope !== target) {
@@ -238,7 +256,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       }
       if (direction === 'auto') {
         if (!remote) return { summary: '远端还没有配置快照。请先在一台设备上传。', changed: [], applied: [] }
-        const result = await autoSync(rawLocal, local, saved, transport, remote, key, signal, checkActive)
+        const result = await autoSync(rawLocal, local, saved, transport, remote, key, signal, checkActive, savedCredentials)
         const pending = pendingCredentials === undefined ? [] : await pendingCredentials()
         const note = pending.length
           ? `另有 ${pending.length} 项凭据有变化，凭据只随手动同步搬运，请在同步范围里处理。`
@@ -254,55 +272,57 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
           [...rawLocal].sort(), [...local].sort(), remote?.etag ?? null]))
         .update(remote?.bytes ?? Buffer.alloc(0))
         .digest('hex')
-      // 凭据那一半先读出预览，它的确认值在下面和配置的绑在一起。
-      const credentialPreview = credentials === undefined
+      // 先在 dryRun 里算一遍凭据计划：它只读不写，写文件等到确认之后。
+      const credentialPlan = credentials === undefined
         ? null
-        : await credentials({ confirmation: undefined, signal, changed: [] })
+        : await credentials({ direction, signal, dryRun: true })
+      const credentialMark = credentialPlan ? [FILE_MARKER] : []
+      const credentialText = credentialWorkOf(credentialPlan) ? [credentialPlan!.summary] : []
+      const credentialWork = credentialWorkOf(credentialPlan)
       if (!confirmation) {
         const action = direction === 'push' ? '上传到远端' : '从远端写到本机'
         const configLine = changes.length
           ? `将${action} ${changes.length} 项配置，涉及 ${entryCount(changes)} 个条目。`
           : '没有需要同步的配置。'
-        const parts = [configLine, ...changes.length ? summarize(changes) : [], keptText]
-        if (credentialPreview) parts.push(credentialPreview.summary)
-        if (credentialPreview && !hasCredentialWork(credentialPreview)) parts.pop()
+        const parts = [configLine, ...changes.length ? summarize(changes) : [], keptText,
+          ...credentialWork ? credentialText : []]
         parts.push('请确认后再应用。')
         return {
           summary: parts.filter(Boolean).join('\n'),
-          changed: [...names, ...credentialPreview?.changed ?? []], applied: [],
-          confirmation: combinedConfirmation(token, credentialPreview?.confirmation),
+          changed: [...names, ...credentialWork ? credentialMark : []],
+          applied: [],
+          confirmation: combinedConfirmation(token, credentialWork ? credentialText.join('\n') : ''),
         }
       }
-      const expected = combinedConfirmation(token, credentialPreview?.confirmation)
-      if (confirmation !== expected) throw new SyncError('本机配置、凭据、远端文件或同步范围已变化。请重新预览。')
-      // 预览阶段凭据那边只读不写，applied 必然为空；真正有没有变化由它自己的确认值把关。
-      if (credentialPreview && credentialPreview.applied.length) {
-        throw new SyncError('凭据文件已变化。请重新预览。')
-      }
+      const expected = combinedConfirmation(token, credentialWork ? credentialText.join('\n') : '')
+      if (confirmation !== expected) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
       checkActive?.()
-      const credentialPart = credentials === undefined || credentialPreview === null
-        ? null
-        : await credentials({ confirmation: credentialPreview.confirmation, signal,
-          changed: credentialPreview.changed })
+      // 确认之后才真的动手：下载方向在这里写本机凭据文件，上传方向下面统一写快照。
+      const appliedPlan = credentials === undefined ? null : await credentials({ direction, signal, dryRun: false })
       if (direction === 'push') {
         requireFileVersion(remote)
-        if (changes.length) {
-          const merged = new Map(saved)
-          for (const [id, config] of local) merged.set(id, mergeConfig(saved.get(id) ?? {}, config) as PatchConfig)
+        const merged = new Map(saved)
+        for (const [id, config] of local) merged.set(id, mergeConfig(saved.get(id) ?? {}, config) as PatchConfig)
+        // 上传时只要配置或凭据有一边要动，就重写整份快照。
+        if (changes.length || credentialWorkOf(appliedPlan)) {
           signal?.throwIfAborted()
-          await transport.write(encodeSnapshot(merged, key), remote)
+          await transport.write(encodeSnapshot({ entries: merged, credentials: appliedPlan?.saved ?? savedCredentials }, key), remote)
         }
         return withCredentials({
           summary: changes.length ? `已上传 ${names.length} 项配置。` : '没有需要同步的配置。',
           changed: names, applied: names,
-        }, credentialPart)
+        }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null)
       }
+      const credentialPart = credentialWork
+        ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark }
+        : null
       if (changes.length) {
         const { applied, failure } = await applyPull(changes, rawLocal, saved, signal, checkActive)
         if (failure) {
           const reason = failure.reason ?? 'DSH 拒绝了这个条目的写入。请检查插件版本与配置覆盖。'
           const done = applied.length ? `已保存：${applied.join('、')}。` : '尚未保存任何配置。'
-          return withCredentials({ summary: `同步停在「${failure.id}」。${reason}${done}`, changed: names, applied },
+          const credentialDone = credentialWork ? '凭据已经写入本机文件。' : ''
+          return withCredentials({ summary: `同步停在「${failure.id}」。${reason}${done}${credentialDone}`, changed: names, applied },
             credentialPart)
         }
         return withCredentials({ summary: `已应用 ${applied.length} 项配置。${keptText}`, changed: names, applied },

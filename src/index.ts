@@ -7,12 +7,13 @@ import { credentialKey, credentialRef, resolveCredentialRef } from '@deepseek-ai
 import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentials-local'
 import Schema from '@deepseek-ai/schemastery'
 import { SyncError } from './error.ts'
-import { createCredentialSync, listCredentialEntries, readCredentialSource } from './credential-sync.ts'
+import { createCredentialSync, credentialNames, eligibleEntries, readCredentialSource } from './credential-sync.ts'
 import { localOnlyState, nodeId, staleRules } from './local-only.ts'
 import { flattenConfig, previewValue, splitKey, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
 import type { PatchConfig } from './patch-view.ts'
 import { registerSyncRoute } from './web.ts'
-import { encryptionKey } from './snapshot.ts'
+import { decodeSnapshot, emptyCredentials, encryptionKey } from './snapshot.ts'
+import type { SnapshotCredentials } from './snapshot.ts'
 import { createSync } from './sync.ts'
 import type { ManualSyncInput, ManualSyncResult, PatchAccess, SyncChannel, SyncInput } from './sync.ts'
 import { snapshotUrl, webdav } from './webdav.ts'
@@ -173,43 +174,46 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     if (username && !password) throw new SyncError('WebDAV 密码未配置。请在插件的同步配置面板保存密码。')
     const key = encryptionKey(secret)
     signal.throwIfAborted()
-    // 凭据文件只在能确认是本机凭据存储时才有意义。
+    // 凭据文件只在能确认是本机凭据存储时才有意义；本地那一段远端部分来自同一份加密快照。
     const provider = ctx.get('credentials')
     const credentialStore = provider instanceof LocalCredentialProvider ? resolveSpec(provider.config).filename : undefined
-    const credentialTransport = async () => {
-      const remote = new URL(url)
-      remote.pathname += '.credentials.bin'
-      return { remote, transport: webdav(remote, { username, password, signal }) }
-    }
-    const credentialOptions = (direction: 'push' | 'pull', transport: Awaited<ReturnType<typeof credentialTransport>>) => ({
-      direction, url: transport.remote.href, username, filename: credentialStore as string,
-      transport: transport.transport,
-      protectedRefs: [ref, passwordRef.get().trim(), passwordEnv.get().trim(), keyEnv.get(),
-        'DSH_SETTINGS_SYNC_PASSWORD', 'DSH_SETTINGS_SYNC_KEY'],
-      key, channel, signal,
-    })
+    const protectedRefs = [ref, passwordRef.get().trim(), passwordEnv.get().trim(), keyEnv.get(),
+      'DSH_SETTINGS_SYNC_PASSWORD', 'DSH_SETTINGS_SYNC_KEY']
     /** 这会儿在同步范围里、又不属于保护名单的凭据名字；统一同步只搬这些。 */
-    const scopedNames = async (options: Parameters<typeof readCredentialSource>[0], runSignal?: AbortSignal) => {
-      const { entries, protectedRefs } = await readCredentialSource({ ...options, signal: runSignal ?? signal })
-      return scopeCredentialNames(entries, protectedRefs, localOnlyState(localOnly.get()))
+    const scopedNames = (saved: SnapshotCredentials) => {
+      const state = localOnlyState(localOnly.get())
+      const entries = {
+        refs: new Map(Object.entries(saved.refs)),
+        records: new Map(Object.entries(saved.records)),
+      } as Parameters<typeof scopeCredentialNames>[0]
+      return scopeCredentialNames(entries, new Set(protectedRefs), state)
+    }
+    const readSource = async (direction: 'push' | 'pull', saved: SnapshotCredentials, runSignal?: AbortSignal) => {
+      if (!credentialStore) throw new SyncError('凭据同步需要 DSH 的本地凭据存储。')
+      const { entries } = await readCredentialSource({ direction, filename: credentialStore, saved,
+        protectedRefs, signal: runSignal ?? signal })
+      return credentialNames(eligibleEntries(entries, new Set(protectedRefs)))
+    }
+    /** 读远端快照里的凭据；远端还没有快照时就是空的一本。 */
+    const remoteCredentials = async (): Promise<SnapshotCredentials> => {
+      const remote = await webdav(url, { username, password, signal }).read()
+      return remote ? decodeSnapshot(remote.bytes, key).credentials : emptyCredentials()
     }
     if (listOnly) {
-      // 同步范围列出配置和凭据两边可选项；读不到凭据文件时只列配置。
-      if (!credentialStore) return listEntries()
+      // 同步范围列出配置和凭据两边可选项；读不到凭据时只列配置。
+      const config = await listEntries()
+      if (!credentialStore) return config
       try {
-        const listed = await listCredentialEntries(credentialOptions('push', await credentialTransport()))
-        return listEntries(listed)
+        const saved = await remoteCredentials()
+        const listed = scopedNames(saved)
+        const names = await readSource('push', saved)
+        return listEntries(names.filter(name => listed.includes(name)))
       } catch (error) {
         if (!(error instanceof SyncError)) throw error
-        return listEntries()
+        return config
       }
     }
-    if (input.direction !== 'auto' && input.scope === 'credentials') {
-      if (!credentialStore) throw new SyncError('凭据同步需要 DSH 的本地凭据存储。')
-      return syncCredentials({ ...credentialOptions(input.direction, await credentialTransport()),
-        selection: input.selection ?? [] })
-    }
-    // 手动同步把凭据一起带上；自动同步只碰配置，凭据只提示有几项有变化。
+    // 手动同步把凭据一起带上，写进同一份加密快照；自动同步只碰配置，凭据只提示有几项有变化。
     const manual = input.direction !== 'auto'
     return sync({
       direction, confirmation, url: url.href, username,
@@ -217,19 +221,25 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(),
       signal, channel, checkActive,
       ...manual && credentialStore
-        ? { credentials: async ({ confirmation: token, signal: runSignal }: { confirmation?: string; signal?: AbortSignal }) => {
-          const options = credentialOptions(direction as 'push' | 'pull', await credentialTransport())
-          const names = await scopedNames(options, signal)
-          if (!names.length) return null
-          return syncCredentials({ ...options, confirmation: token, signal: runSignal, selection: names,
-            eligible: new Set(names), describe: countsText })
+        ? { credentials: async ({ direction: runDirection, signal: runSignal, dryRun }: { direction: 'push' | 'pull'; signal?: AbortSignal; dryRun: boolean }) => {
+          const saved = await remoteCredentials()
+          const names = await readSource(runDirection, saved)
+          const inScope = names.filter(name => scopedNames(saved).includes(name))
+          if (!inScope.length) return null
+          const outcome = await syncCredentials({ direction: runDirection, filename: credentialStore,
+            saved, selection: inScope, describe: countsText, running: busy, signal: runSignal ?? signal, dryRun })
+          return { summary: outcome.summary, edited: outcome.edited, saved: outcome.saved }
         } }
         : {},
       ...manual || !credentialStore
         ? {}
         : { pendingCredentials: async () => {
-          const options = credentialOptions('push', await credentialTransport())
-          return scopedNames({ ...options, signal })
+          try {
+            return scopedNames(await remoteCredentials()).filter(name => name !== '')
+          } catch (error) {
+            if (!(error instanceof SyncError)) throw error
+            return []
+          }
         } },
     })
   }
