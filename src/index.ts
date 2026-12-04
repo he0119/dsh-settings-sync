@@ -9,7 +9,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import Schema from '@deepseek-ai/schemastery'
 import { SyncError } from './error.ts'
 import { createCredentialSync, listCredentialEntries } from './credential-sync.ts'
-import { localOnlyState, nodeId } from './local-only.ts'
+import { localOnlyState, nodeId, staleRules } from './local-only.ts'
 import { flattenConfig, previewValue, splitKey, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
 import type { PatchConfig } from './patch-view.ts'
 import { registerSyncRoute } from './web.ts'
@@ -60,34 +60,47 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     }
   }
 
-  /** 去掉仅本机条目/键、!!js 表达式，以及设置接口标成秘密的字段。 */
-  function makeFilter() {
-    const state = localOnlyState(config.sync.localOnly.get())
+  function secretsByNamespace() {
     const secrets = new Map<string, string[][]>()
     for (const form of ctx.settings.describe({ redactSecrets: true })) {
       if (form.secrets?.length) secrets.set(form.ns, form.secrets.map(secret => [...secret.path]))
     }
-    return (value: PatchConfig, id: string) => {
-      const visible = stripWhere(stripExpressions(value), path => !state.isLocalOnly(nodeId([id, ...path])))
-      return stripPaths(visible, secrets.get(id) ?? [])
-    }
+    return secrets
   }
 
-  /** 同步范围：本机补丁里的叶子节点，外加每个节点当前值的一行摘要。 */
+  /** 清单与同步共同的裁剪：去掉 !!js 表达式和设置接口标成秘密的字段。 */
+  function visibleConfig(value: PatchConfig, id: string, secrets: Map<string, string[][]>) {
+    return stripPaths(stripExpressions(value), secrets.get(id) ?? [])
+  }
+
+  /** 同步时再叠上仅本机规则。 */
+  function makeFilter() {
+    const state = localOnlyState(config.sync.localOnly.get())
+    const secrets = secretsByNamespace()
+    return (value: PatchConfig, id: string) =>
+      stripWhere(visibleConfig(value, id, secrets), path => !state.isLocalOnly(nodeId([id, ...path])))
+  }
+
+  /**
+   * 同步范围：本机补丁里的叶子节点、当前值的一行摘要，以及匹配不到任何节点的规则。
+   * 这里不按仅本机规则裁剪——被排除的行要留在树里、显示为未勾选，否则取消勾选之后就没法再勾回来。
+   */
   function listEntries() {
-    const filter = makeFilter()
+    const secrets = secretsByNamespace()
     const entries: string[] = []
     const values: Record<string, string> = {}
+    const leaves: string[][] = []
     for (const [id, value] of patchAccess().read()) {
-      const visible = filter(value, id)
-      for (const [key, leaf] of flattenConfig(visible)) {
-        const node = nodeId([id, ...splitKey(key)])
+      for (const [key, leaf] of flattenConfig(visibleConfig(value, id, secrets))) {
+        const segments = [id, ...splitKey(key)]
+        const node = nodeId(segments)
         entries.push(node)
         values[node] = previewValue(leaf)
+        leaves.push(segments)
       }
     }
     entries.sort()
-    return { entries, values }
+    return { entries, values, stale: staleRules(config.sync.localOnly.get(), leaves) }
   }
 
   const sync = createSync(patchAccess())

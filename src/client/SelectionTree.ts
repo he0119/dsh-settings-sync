@@ -1,7 +1,7 @@
 import { createElement as h, Fragment, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { idSegments, isPrefix, localOnlyState, nodeId, parseRule, toggleLocalOnly } from '../local-only.ts'
+import { localOnlyState, nodeId, toggleLocalOnly } from '../local-only.ts'
 import type { Translate } from './locales.ts'
 import { prefix } from './styles.ts'
 
@@ -90,6 +90,8 @@ interface TreeBaseProps {
   labelledBy: string
   /** 叶子节点的当前值摘要；没有就不显示。 */
   values?: Readonly<Record<string, string>>
+  /** 宿主算出的、在本机配置里找不到对应节点的规则。 */
+  stale?: readonly string[]
 }
 
 interface LocalOnlyTreeProps extends TreeBaseProps {
@@ -115,11 +117,7 @@ export function SelectionTree(props: SelectionTreeProps) {
     [props.kind, props.kind === 'localOnly' ? props.rules : undefined])
   const picked = new Set(props.kind === 'credentials' ? props.selection : [])
   const remaining = props.kind === 'credentials' ? Math.max(0, props.limit - picked.size) : 0
-  const leaves = useMemo(() => entries.map(entry => idSegments(entry.id)), [entries])
-  const stale = useMemo(() => props.kind !== 'localOnly' ? [] : props.rules.filter((raw) => {
-    const rule = parseRule(raw)
-    return rule !== undefined && !leaves.some(leaf => isPrefix(rule.segments, leaf))
-  }), [props.kind, props.kind === 'localOnly' ? props.rules : undefined, leaves])
+  const stale = props.kind === 'localOnly' ? props.stale ?? [] : []
 
   function toggle(path: string) {
     setExpanded(current => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { invalidRules, localOnlyState, nodeId, parseRule, toggleLocalOnly } from '../src/local-only.ts'
+import { invalidRules, localOnlyState, nodeId, parseRule, staleRules, toggleLocalOnly } from '../src/local-only.ts'
 
 test('rules can keep a whole entry or one key on this machine', () => {
   const state = localOnlyState(['session-manager', 'ui-theme:preference'])
@@ -32,4 +32,11 @@ test('toggling a node rewrites rules for that subtree', () => {
   assert.deepEqual(toggleLocalOnly(['ui-theme'], 'ui-theme:preference', true), ['ui-theme', '+ui-theme:preference'])
   assert.deepEqual(toggleLocalOnly(['ui-theme:preference'], 'ui-theme', true), [])
   assert.deepEqual(toggleLocalOnly(['ui-theme:preference'], 'ui-theme:preference', false), ['ui-theme:preference'])
+})
+test('rules that match no local node are reported instead of silently kept', () => {
+  const leaves = [['session-manager', 'sync', 'machineId'], ['ui-theme', 'preference']]
+  assert.deepEqual(staleRules(['session-manager', 'ui-theme:preference'], leaves), [])
+  assert.deepEqual(staleRules(['session-manager', 'gone-entry', 'ui-theme:appearance', '+gone-entry'], leaves),
+    ['gone-entry', 'ui-theme:appearance', '+gone-entry'])
+  assert.deepEqual(staleRules(['bad rule'], leaves), ['bad rule'])
 })
