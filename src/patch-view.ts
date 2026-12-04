@@ -193,3 +193,20 @@ export function stripWhere(config: PatchConfig, keep: (path: string[]) => boolea
   }
   return walk(config, [])
 }
+function arrayPreview(value: PatchValue[]): string {
+  const ids = value.map(item => isPlainObject(item) && typeof item.id === 'string' ? item.id : undefined)
+  if (value.length > 0 && ids.every(id => id !== undefined)) return `${value.length} 项：${ids.join('、')}`
+  if (value.every(item => item === null || typeof item !== 'object')) {
+    return `${value.length} 项：${value.map(item => String(item)).join('、')}`
+  }
+  return JSON.stringify(value) ?? ''
+}
+
+/** 同步范围里显示的一行值：折成单行、截断；对象用 JSON，数组取 id 或直接列元素。 */
+export function previewValue(value: PatchValue | undefined, limit = 300): string {
+  if (value === undefined) return ''
+  const raw = Array.isArray(value) ? arrayPreview(value) : typeof value === 'string' ? value : JSON.stringify(value) ?? ''
+  const oneLine = raw.replace(/\s+/g, ' ').trim()
+  const characters = [...oneLine]
+  return characters.length > limit ? `${characters.slice(0, limit - 1).join('')}…` : oneLine
+}

@@ -87,6 +87,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const [snapshot, setSnapshot] = useState(() => configForm?.getSnapshot())
   const [draft, setDraft] = useState<Draft | null>(null)
   const [entries, setEntries] = useState<string[] | undefined>(undefined)
+  const [values, setValues] = useState<Record<string, string>>({})
   const [entriesError, setEntriesError] = useState(false)
   const [entriesAttempt, setEntriesAttempt] = useState(0)
   const [password, setPassword] = useState('')
@@ -144,7 +145,10 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         const result: unknown = await response.json()
         if (!response.ok || !isObject(result) || !Array.isArray(result.entries) ||
           !result.entries.every(entry => typeof entry === 'string')) throw new Error('Invalid scope list')
-        if (!disposed) setEntries([...new Set(result.entries as string[])])
+        const listed = isObject(result.values)
+          ? Object.fromEntries(Object.entries(result.values).filter(([, value]) => typeof value === 'string')) as Record<string, string>
+          : {}
+        if (!disposed) { setEntries([...new Set(result.entries as string[])]); setValues(listed) }
       } catch {
         if (!disposed && !controller.signal.aborted) { setEntries(undefined); setEntriesError(true) }
       }
@@ -318,7 +322,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         } else if (confirmation) {
           if (!Array.isArray(result.applied) || !Array.isArray(result.changed)) throw new Error('Invalid sync result')
           setFeedback({ ...target, error: result.applied.length < result.changed.length, text: summary })
-          if (mounted.current) setEntries(undefined)
+          if (mounted.current) { setEntries(undefined); setValues({}) }
           setEntriesAttempt(value => value + 1)
         } else {
           setFeedback({ ...target, error: false, text: summary })
@@ -463,7 +467,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
             }, t('retry')),
           ),
           entries !== undefined && !entries.length && h('p', { role: 'status' }, t('syncScopeEmpty')),
-          h(SelectionTree, { kind: 'localOnly', t, entries: nodes, rules: localOnly, disabled: fieldDisabled,
+          h(SelectionTree, { kind: 'localOnly', t, entries: nodes, values, rules: localOnly, disabled: fieldDisabled,
             labelledBy: `${prefix}-scope`, onChange: next => edit('localOnly', next),
           }),
         ),

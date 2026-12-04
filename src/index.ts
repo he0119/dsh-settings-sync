@@ -10,7 +10,7 @@ import Schema from '@deepseek-ai/schemastery'
 import { SyncError } from './error.ts'
 import { createCredentialSync, listCredentialEntries } from './credential-sync.ts'
 import { localOnlyState, nodeId } from './local-only.ts'
-import { flattenConfig, splitKey, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
+import { flattenConfig, previewValue, splitKey, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
 import type { PatchConfig } from './patch-view.ts'
 import { registerSyncRoute } from './web.ts'
 import { encryptionKey } from './snapshot.ts'
@@ -73,14 +73,21 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     }
   }
 
+  /** 同步范围：本机补丁里的叶子节点，外加每个节点当前值的一行摘要。 */
   function listEntries() {
     const filter = makeFilter()
     const entries: string[] = []
+    const values: Record<string, string> = {}
     for (const [id, value] of patchAccess().read()) {
       const visible = filter(value, id)
-      for (const key of flattenConfig(visible).keys()) entries.push(nodeId([id, ...splitKey(key)]))
+      for (const [key, leaf] of flattenConfig(visible)) {
+        const node = nodeId([id, ...splitKey(key)])
+        entries.push(node)
+        values[node] = previewValue(leaf)
+      }
     }
-    return entries.sort()
+    entries.sort()
+    return { entries, values }
   }
 
   const sync = createSync(patchAccess())
@@ -158,7 +165,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       if (listOnly) return { entries: await listCredentialEntries(options) }
       return syncCredentials({ ...options, selection: input.selection ?? [] })
     }
-    if (listOnly) return { entries: listEntries() }
+    if (listOnly) return listEntries()
     return sync({
       direction, confirmation, url: url.href, username,
       transport: webdav(url, { username, password, signal }), key,
@@ -206,7 +213,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       if (!config.sync.auto.get()) return '自动同步已关闭。'
       return autoStatus?.target === autoTarget() ? autoStatus.summary : '等待第一次自动检查。'
     }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true),
-    () => ({ entries: listEntries() })), 'settings sync web route')
+    () => listEntries()), 'settings sync web route')
   })
   ctx.effect(() => {
     const timer = setInterval(async () => {

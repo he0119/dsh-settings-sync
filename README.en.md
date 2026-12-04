@@ -73,6 +73,10 @@ Sync scope lists every syncable entry in this device's patch file, expanded by e
 all of them sync by default. Unchecking an entry or a key marks it "this device only": it is not
 uploaded and is never overwritten by a download. A group row shows "device-only / total".
 
+Each row shows that item's current value from the patch file on the right: one line, truncated when
+long, with the full text in the tooltip; arrays read "N items: …". It is the value written in the
+patch, not the plugin default, and secret paths never appear here.
+
 These never sync:
 
 - the plugin's own `settings-sync` entry (URL, username, and scope differ per device);
