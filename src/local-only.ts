@@ -94,3 +94,10 @@ export function toggleLocalOnly(rules: readonly string[], id: string, synced: bo
 export function invalidRules(rules: readonly string[]): string[] {
   return rules.filter(raw => parseRule(raw) === undefined)
 }
+/** 找出在本机配置里找不到对应节点的规则；写法不合法的也算在里面，让页面能提示并移除。 */
+export function staleRules(rules: readonly string[], leaves: readonly (readonly string[])[]): string[] {
+  return rules.filter((raw) => {
+    const rule = parseRule(raw)
+    return rule === undefined || !leaves.some(leaf => isPrefix(rule.segments, leaf))
+  })
+}

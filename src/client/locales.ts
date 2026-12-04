@@ -17,7 +17,7 @@ const zh = {
   syncScopeFailed: '无法读取本机配置。',
   syncScopeEmpty: '本机配置补丁里没有可同步的条目。',
   localOnlyBadge: '仅本机',
-  localOnlyStale: '这些规则在本机配置里找不到对应条目或键取消勾选可移除）。',
+  localOnlyStale: '这些规则在本机配置里找不到对应条目或键（取消勾选即可移除）。',
   treeSelected: '同步 {count} 项，共 {total} 项',
   treeSelectedLimited: '已选 {count} 项，上限 {limit} 项',
   treeGroupLocalOnly: '{count}/{total} 项仅本机',

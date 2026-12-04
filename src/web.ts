@@ -8,7 +8,7 @@ const MAX_BODY_BYTES = 1024
 const MAX_CREDENTIAL_BODY_BYTES = 256 * 1024
 
 function json(res: ServerResponse, status: number,
-  body: ManualSyncResult | { summary: string } | { error: string } | { entries: string[]; values?: Record<string, string> }) {
+  body: ManualSyncResult | { summary: string } | { error: string } | { entries: string[]; values?: Record<string, string>; stale?: string[] }) {
   if (res.destroyed) return
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -41,7 +41,7 @@ export interface SyncRoute {
 
 export type RunWebSync = (input: ManualSyncInput, signal: AbortSignal, channel: 'web') => Promise<ManualSyncResult>
 type ListCredentials = (direction: ManualSyncInput['direction'], signal: AbortSignal) => Promise<{ entries: string[] }>
-type ListSettings = () => { entries: string[]; values?: Record<string, string> }
+type ListSettings = () => { entries: string[]; values?: Record<string, string>; stale?: string[] }
 
 export function registerSyncRoute(webServer: { register(route: SyncRoute): () => void },
   runSync: RunWebSync, autoStatus?: () => string, listCredentials?: ListCredentials,
