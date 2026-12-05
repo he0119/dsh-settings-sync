@@ -23,8 +23,9 @@ devices. You can also provide it through the local credential store or the
 `DSH_SETTINGS_SYNC_KEY` environment variable at startup.
 
 In the plugin detail page on both devices, find "Sync settings" and enter an HTTPS WebDAV
-directory URL ending in `/`. The plugin uses `dsh-settings.bin` inside that directory; you can also
-keep using the full URL of an existing file. When the server needs a login, fill in the user name
+directory URL. The plugin creates a `dsh-settings-sync` folder inside it and keeps `dsh-settings.bin`
+there; the folder is created on the first upload, so you do not have to make it by hand. A URL
+without a trailing slash counts as a directory too, so `…/dav` and `…/dav/` mean the same place. When the server needs a login, fill in the user name
 and password, then click "Save settings". The password is stored in the DSH credential store;
 leaving it blank keeps the saved password. With the startup environment you can keep providing the
 password through `DSH_SETTINGS_SYNC_PASSWORD`.
@@ -44,7 +45,7 @@ The device-only list can also live in the configuration patch:
 
 `sync.passwordRef` names the credential reference for the WebDAV password; the default is
 `DSH_SETTINGS_SYNC_PASSWORD`. The existing `sync.passwordEnv` setting is still read. `sync.keyEnv`
-names the credential for the encryption key. Both devices need the same file URL and the same
+names the credential for the encryption key. Both devices need the same folder and the same
 encryption key.
 
 ## Usage
@@ -60,9 +61,10 @@ encryption key.
   click "Confirm upload" or "Confirm download". "Cancel" discards the preview.
 ## What gets synced
 
-Sync scope lists every syncable entry in this device's patch file, expanded by entry and key, and
-all of them sync by default. Unchecking an entry or a key marks it "this device only": it is not
-uploaded and is never overwritten by a download. A group row shows "device-only / total".
+Sync scope lists every syncable entry in this device's patch file together with this device's
+credentials, expanded by entry and key, and all of them sync by default. Unchecking an entry, a key
+or a credential marks it "this device only": it is not uploaded and is never overwritten by a
+download. A group row shows "device-only / total".
 
 Each row shows that item's current value from the patch file on the right: one line, truncated when
 long, with the full text in the tooltip; arrays read "N items: …". It is the value written in the
@@ -87,20 +89,23 @@ to 256 KiB.
 
 ### Credentials sync
 
-In Manual credential sync, choose Upload to server or Download from server, then select credentials
-from the source. The list shows names and starts with nothing selected. Short lists are expanded to
-show individual entries. A group that exceeds the limit shows how many slots are left. The preview
-shows the destination and how many credentials will be added or overwritten. Use Back to selection to
-adjust your choices. Confirmation writes the selected credentials.
+Credentials ride along with a manual configuration sync; you pick them in Sync scope, where they are
+listed by name under a Credentials group, and unchecking one keeps it on this device. Preview upload
+or Preview download lists the configuration entries and the credentials that would change (credentials
+report only how many are added or overwritten), and one confirmation writes both. If either side
+changed before you confirm, preview again.
 
-WebDAV stores a separate encrypted file by appending `.credentials.bin` to the settings snapshot
-name. The local WebDAV password and encryption key stay on the device. Automatic sync covers
-configuration only.
+Credentials and configuration share one encrypted snapshot, so the remote holds a single file.
+Whether a credential syncs depends entirely on Sync scope: everything is in by default, unchecking one
+keeps it on this device, and the plugin keeps no exclusion list of its own, so the WebDAV password and
+encryption key used for syncing are listed too; uncheck them if you do not want them moved.
+Automatic sync covers configuration only; when credentials in scope have changed, its result mentions
+how many, and you sync them by hand.
 
 - The host identifies entries as `ref:NAME` (credential reference) or `record:scope/id`
   (credential record).
-- A download merges per entry and keeps entries that exist only on the target. The local WebDAV
-  password and sync encryption key cannot be selected.
+- A download merges per entry and keeps entries that exist only on the target. Only the names checked
+  in Sync scope move.
 - WebDAV must support conditional `PUT` requests; updating an existing file also needs a strong
   ETag (used to mark the file version). When the server redirects, use the final file URL instead.
 

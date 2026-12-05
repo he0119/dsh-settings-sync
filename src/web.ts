@@ -41,7 +41,7 @@ export interface SyncRoute {
 
 export type RunWebSync = (input: ManualSyncInput, signal: AbortSignal, channel: 'web') => Promise<ManualSyncResult>
 type ListCredentials = (direction: ManualSyncInput['direction'], signal: AbortSignal) => Promise<{ entries: string[] }>
-type ListSettings = () => { entries: string[]; values?: Record<string, string>; stale?: string[] }
+type ListSettings = () => Promise<{ entries: string[]; values?: Record<string, string>; stale?: string[] }> | { entries: string[]; values?: Record<string, string>; stale?: string[] }
 
 export function registerSyncRoute(webServer: { register(route: SyncRoute): () => void },
   runSync: RunWebSync, autoStatus?: () => string, listCredentials?: ListCredentials,
@@ -83,7 +83,7 @@ export function registerSyncRoute(webServer: { register(route: SyncRoute): () =>
             (confirmation !== undefined && (typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)))) {
           return json(res, 400, { error: '同步请求格式无效。' })
         }
-        if (action === 'list' && scope === 'settings' && listSettings) return json(res, 200, listSettings())
+        if (action === 'list' && scope === 'settings' && listSettings) return json(res, 200, await listSettings())
         if (action === 'list' && listCredentials) {
           return json(res, 200, await listCredentials(direction, cancellation.signal))
         }

@@ -1,6 +1,7 @@
 import { createElement as h, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, InputHTMLAttributes, MouseEvent } from 'react'
 import { Button, Input, Pill, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { CREDENTIAL_ENTRY } from '../sync-scope.ts'
 import { idSegments } from '../local-only.ts'
 import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './host.ts'
 import type { Translate } from './locales.ts'
@@ -38,7 +39,18 @@ interface SyncPanelProps {
 }
 
 const endpoint = '/api/dsh-settings-sync/run'
-const maxCredentialSelection = 128
+
+/** 用户写的是上级目录：统一补上结尾斜杠，写不出合法地址时返回 undefined。 */
+function folderAddress(value: string): URL | undefined {
+  if (!value) return undefined
+  try {
+    const url = new URL(value)
+    if (!url.pathname.endsWith('/')) url.pathname += '/'
+    return url
+  } catch {
+    return undefined
+  }
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -67,8 +79,12 @@ function credentialPreviewSummary(counts: unknown, direction: Direction, t: Tran
   return counts.replaced > 0 ? `${summary}\n${t('credentialOverwriteHint')}` : summary
 }
 
-function scopeNodes(entries: readonly string[]): TreeEntry[] {
-  return entries.map(id => ({ id, path: idSegments(id) }))
+/** 同步范围里的节点：配置行按条目和键分段，凭据行挂在「凭据」分组下。 */
+function scopeNodes(entries: readonly string[], t: Translate): TreeEntry[] {
+  return entries.map(id => {
+    if (!id.startsWith(`${CREDENTIAL_ENTRY}:`)) return { id, path: idSegments(id) }
+    return { id, path: [t('credentialScopeGroup'), id.slice(CREDENTIAL_ENTRY.length + 1)] }
+  })
 }
 
 function SettingRow({ id, label, hint, state, input }: SettingRowProps) {
@@ -97,6 +113,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const [values, setValues] = useState<Record<string, string>>({})
   const [staleRules, setStaleRules] = useState<string[]>([])
   const [entriesError, setEntriesError] = useState(false)
+  // 范围列表为什么没列全；只给排查用，不挡住配置同步。
+  const [scopeNote, setScopeNote] = useState<'scopeListInvalid' | 'scopeListPartial' | null>(null)
   const [entriesAttempt, setEntriesAttempt] = useState(0)
   const [password, setPassword] = useState('')
   const [syncKey, setSyncKey] = useState('')
@@ -116,9 +134,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const localOnly = draft?.localOnly ?? savedLocalOnly
   const rulesChanged = !sameChoices(localOnly, savedLocalOnly)
   const dirty = accountChanged || auto !== (address?.auto ?? false) || rulesChanged || password !== '' || syncKey !== ''
-  const nodes = useMemo(() => scopeNodes(entries ?? []), [entries])
-  const pickerEntries = picker?.entries
-  const picks = useMemo(() => credentialNodes(pickerEntries ?? [], t), [pickerEntries, t])
+  const nodes = useMemo(() => scopeNodes(entries ?? [], t), [entries, t])
   const [autoStatus, setAutoStatus] = useState('')
   const addressBusy = saving || snapshot?.status === 'loading'
   const active = useRef<{ controller: AbortController; scope: Scope; applying: boolean } | null>(null)
@@ -144,6 +160,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     let disposed = false
     const controller = new AbortController()
     setEntriesError(false)
+    setScopeNote(null)
     void (async () => {
       try {
         const response = await fetch(endpoint, {
@@ -159,8 +176,13 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           : {}
         const stale = Array.isArray(result.stale) ? result.stale.filter((rule): rule is string => typeof rule === 'string') : []
         if (!disposed) { setEntries([...new Set(result.entries as string[])]); setValues(listed); setStaleRules(stale) }
-      } catch {
-        if (!disposed && !controller.signal.aborted) { setEntries(undefined); setEntriesError(true) }
+      } catch (error) {
+        // 宿主因为读不到凭据文件会把凭据行丢掉，这不代表配置也读不出来；这里只记下原因，不整片报错。
+        if (!disposed && !controller.signal.aborted) {
+          setEntries(undefined)
+          setEntriesError(true)
+          setScopeNote(error instanceof SyntaxError ? 'scopeListInvalid' : 'scopeListPartial')
+        }
       }
     })()
     return () => { disposed = true; controller.abort() }
@@ -227,7 +249,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     setFeedback(null)
     try {
       const rawUrl = url.trim()
-      const parsed = rawUrl ? new URL(rawUrl) : undefined
+      // 地址一律当成文件夹：存的时候补上结尾斜杠，填写 …/dsh 和 …/dsh/ 存成同一个值。
+      const parsed = folderAddress(rawUrl)
       if (parsed ? parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash
         : Boolean(address.url || (auto && !address.auto))) {
         throw new Error(t('addressHint'))
@@ -283,80 +306,55 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     if (!pending && document.activeElement === document.body) {
       if (preview) previewHeading.current?.focus()
       else if (feedback) feedbackElement.current?.focus()
-      else if (pickerEntries?.length) pickerPanel.current?.focus()
     }
-  }, [pending, preview, pickerEntries, feedback])
+  }, [pending, preview, feedback])
 
-  async function request(intent: ListRequest | PreviewRequest | Preview) {
+  /**
+   * 一次同步请求：预览、确认、范围列表都走它。凭据现在跟配置同一次走完，
+   * 所以这里不再区分「先列凭据再挑」的旧流程。
+   */
+  async function request(intent: PreviewRequest | Preview) {
     if (active.current || addressBusy || dirty || !address?.url) return
     if ('confirmation' in intent && intent !== preview) return
     const { scope, direction } = intent
     const target = { scope, direction }
     const confirmation = 'confirmation' in intent ? intent.confirmation : undefined
-    const isCredentials = scope === 'credentials'
     if (configForm?.getSnapshot().revision !== snapshot?.revision) return
-    const listing = 'action' in intent
-    const refreshing = listing && intent.refresh && picker?.direction === direction
-    const selection = 'selection' in intent ? intent.selection : undefined
-    const verifyingWrite = isCredentials && !listing && (Boolean(confirmation) || feedback?.retry === 'verifyWrite')
-    if (selection && (selection.length === 0 || selection.length > maxCredentialSelection)) return
     const controller = new AbortController()
     active.current = { controller, scope, applying: Boolean(confirmation) }
-    setPending({ ...target, phase: listing ? 'listingCredentials' : confirmation ? 'applying' : 'previewing' })
+    setPending({ ...target, phase: confirmation ? 'applying' : 'previewing' })
     setFeedback(null)
-    if (!isCredentials || !confirmation) setPreview(null)
-    if (listing && !refreshing) setPicker({ scope: 'credentials', direction, selection: [] })
-    else if (!isCredentials) setPicker(null)
+    if (!confirmation) setPreview(null)
     try {
       const response = await fetch(endpoint, {
         method: 'POST', credentials: 'same-origin', signal: controller.signal,
         headers: { 'content-type': 'application/json', 'x-dsh-settings-sync': '1' },
-        body: JSON.stringify(listing ? { ...target, action: 'list' } : { ...target, selection, confirmation }),
+        body: JSON.stringify({ ...target, confirmation }),
       })
       const result: unknown = await response.json()
       if (!mounted.current || controller.signal.aborted) return
-      if (listing) {
-        const entries = isObject(result) ? result.entries : undefined
-        if (!response.ok || !Array.isArray(entries) || !entries.every(entry =>
-          typeof entry === 'string' && (entry.startsWith('ref:') || entry.startsWith('record:')),
-        )) throw new Error('Invalid credential list')
-        const listed = new Set<string>(entries)
-        const retained = refreshing ? picker.selection.filter(id => listed.has(id)) : []
-        const removed = refreshing ? picker.selection.length - retained.length : 0
-        setPicker({ scope: 'credentials', direction, entries: [...listed], selection: retained })
-        if (!listed.size) setFeedback({ ...target, error: false, text: t(direction === 'push' ? 'credentialsLocalEmpty' : 'credentialsRemoteEmpty') })
-        else if (removed) setFeedback({ ...target, error: false, text: t('credentialSelectionRemoved').replace('{count}', String(removed)) })
-      } else if (!response.ok) {
-        // 凭据同步只使用固定提示，避免把宿主错误的内容展示在页面上。
-        if (isCredentials) throw new Error('Credential request failed')
+      if (!response.ok) {
         const text = isObject(result) && typeof result.error === 'string' ? result.error : t('requestFailed')
         setFeedback({ ...target, error: true, text })
-      } else {
-        if (!isObject(result) || typeof result.summary !== 'string') throw new Error('Invalid sync response')
-        const { summary } = result
-        if (typeof result.confirmation === 'string' && result.confirmation) {
-          const counts = isCredentials ? credentialPreviewSummary(result.credentialCounts, direction, t) : undefined
-          setPreview({ ...intent, confirmation: result.confirmation, summary: counts ?? summary })
-        } else if (confirmation) {
-          if (!Array.isArray(result.applied) || !Array.isArray(result.changed)) throw new Error('Invalid sync result')
-          setPreview(null)
-          if (isCredentials) setPicker(null)
-          setFeedback({ ...target, error: result.applied.length < result.changed.length, text: summary })
-          if (mounted.current) { setEntries(undefined); setValues({}); setStaleRules([]) }
-          setEntriesAttempt(value => value + 1)
-        } else {
-          const noChanges = isCredentials && Array.isArray(result.changed) && result.changed.length === 0
-          setFeedback({ ...target, error: false, text: noChanges ? t('credentialsNoChanges') : summary })
-        }
+        return
       }
+      if (!isObject(result) || typeof result.summary !== 'string') throw new Error('Invalid sync response')
+      const { summary } = result
+      if (typeof result.confirmation === 'string' && result.confirmation) {
+        setPreview({ ...intent, confirmation: result.confirmation, summary })
+        return
+      }
+      if (!Array.isArray(result.applied) || !Array.isArray(result.changed)) throw new Error('Invalid sync result')
+      setPreview(null)
+      setFeedback({ ...target, error: result.applied.length < result.changed.length, text: summary })
+      // 写完一轮要重新列范围，本机配置和凭据都可能变了。
+      if (mounted.current) { setEntries(undefined); setValues({}); setStaleRules([]) }
+      setEntriesAttempt(value => value + 1)
     } catch {
       if (controller.signal.aborted || !mounted.current) return
-      const message = isCredentials
-        ? t(listing ? 'credentialsListFailed' : verifyingWrite ? 'credentialsOutcomeUnknown' : 'credentialsPreviewFailed')
-        : t(confirmation ? 'outcomeUnknown' : 'requestFailed')
       setPreview(null)
-      const retry: Feedback['retry'] = isCredentials ? (listing ? 'list' : verifyingWrite ? 'verifyWrite' : 'preview') : undefined
-      setFeedback({ ...target, error: true, text: message, ...(retry && { retry }) })
+      const retry: Feedback['retry'] = confirmation ? 'verifyWrite' : undefined
+      setFeedback({ ...target, error: true, text: t(confirmation ? 'outcomeUnknown' : 'requestFailed'), ...(retry && { retry }) })
     } finally {
       active.current = null
       if (mounted.current) setPending(null)
@@ -366,18 +364,14 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   function start(event: MouseEvent<HTMLButtonElement>, target: SyncTarget) {
     if (active.current) return
     previewButton.current = event.currentTarget
-    const { scope, direction } = target
-    if (scope === 'credentials') void request({ scope, direction, action: 'list' })
-    else void request({ scope, direction })
+    void request({ scope: 'settings', direction: target.direction })
   }
 
   function cancel() {
     setPreview(null)
-    setPicker(null)
     setFeedback(null)
     previewButton.current?.focus()
   }
-
   const readOnly = !address || !snapshot?.writable
   const fieldDisabled = readOnly || Boolean(addressBusy || pending)
   const passwordDisabled = fieldDisabled || !credentials || credentialInfo?.[ref]?.writable === false
@@ -431,82 +425,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     )
   }
 
-  function credentialActions() {
-    const scope = 'credentials'
-    const heading = `${prefix}-${scope}-actions`
-    const shownPreview = preview?.scope === scope ? preview : null
-    const status = feedback?.scope === scope ? feedback : null
-    const verifyingWrite = status?.retry === 'verifyWrite'
-    const selectedDirection = picker?.direction ?? status?.direction
-    const pickedCount = picker?.selection.length ?? 0
-    const target = shownPreview?.direction === 'push' ? 'Upload' : 'Download'
-    const directionId = (direction: Direction) => `${prefix}-credential-${direction}`
-    return h('section', { className: `${prefix}__group`, 'aria-labelledby': heading },
-      h('h3', { id: heading }, t('credentialsOperations')),
-      h('p', { className: `${prefix}__hint` }, t('credentialsIntroduction')),
-      h('div', { className: `${prefix}__preview` },
-        h('div', { className: `${prefix}__actions`, role: 'group', 'aria-label': t('credentialDirection') },
-          ...(['push', 'pull'] as const).map(direction => h(Pill, {
-            id: directionId(direction), key: direction, active: selectedDirection === direction,
-            'aria-pressed': selectedDirection === direction, disabled: syncDisabled,
-            onClick: (event: MouseEvent<HTMLButtonElement>) => {
-              if (direction !== selectedDirection || !picker?.entries?.length) start(event, { scope, direction })
-            },
-          }, t(direction === 'push' ? 'credentialsPush' : 'credentialsPull'))),
-        ),
-        !address?.url && h('p', { className: `${prefix}__hint` }, t('credentialsNeedsAddress')),
-        address?.url && dirty && h('p', { className: `${prefix}__hint` }, t('dirtyAddress')),
-        syncProgress(scope),
-        status && syncFeedback(status),
-        status?.retry === 'list' && h('div', { className: `${prefix}__actions` },
-          h(Button, { ...actionButton, disabled: syncDisabled,
-            onClick: () => void request({ scope, direction: status.direction, action: 'list', refresh: true }),
-          }, t('retry')),
-        ),
-        verifyingWrite && picker && pickedCount > 0 && h('div', { className: `${prefix}__actions` },
-          h(Button, { ...actionButton, disabled: syncDisabled, onClick: cancel }, t('cancel')),
-          h(Button, { ...actionButton, variant: 'primary', disabled: syncDisabled,
-            onClick: () => void request({ scope, direction: picker.direction, selection: picker.selection }),
-          }, t('previewCredentialsAgain')),
-        ),
-        picker?.entries?.length ? h('div', {
-          className: `${prefix}__credential-picker`, ref: pickerPanel, tabIndex: -1, hidden: Boolean(shownPreview || verifyingWrite),
-          role: 'group', 'aria-label': t('credentialSelection'),
-        },
-          h(SelectionTree, { key: picker.direction, kind: 'credentials', t, entries: picks, selection: picker.selection,
-            limit: maxCredentialSelection, disabled: syncDisabled, labelledBy: directionId(picker.direction),
-            onChange: selection => {
-              setPicker({ ...picker, selection })
-              setFeedback(null)
-            },
-          }),
-          h('div', { className: `${prefix}__actions` },
-            h('p', { className: `${prefix}__note`, role: 'status' }, t('treeSelectedLimited')
-              .replace('{count}', String(pickedCount)).replace('{limit}', String(maxCredentialSelection))),
-            h(Button, { ...actionButton, disabled: syncDisabled, onClick: cancel }, t('cancel')),
-            status?.retry === 'preview' && h(Button, { ...actionButton, disabled: syncDisabled,
-              onClick: () => void request({ scope, direction: picker.direction, action: 'list', refresh: true }),
-            }, t('credentialReloadList')),
-            h(Button, { ...actionButton, variant: 'primary', disabled: syncDisabled || !pickedCount,
-              onClick: () => void request({ scope, direction: picker.direction, selection: picker.selection }),
-            }, t(status?.retry === 'preview' ? 'previewCredentialsAgain' : picker.direction === 'push' ? 'previewCredentialPush' : 'previewCredentialPull')),
-          ),
-          !pickedCount && h('p', { className: `${prefix}__hint` }, t('credentialPickOne')),
-          pickedCount === maxCredentialSelection && h('p', { className: `${prefix}__hint` }, t('credentialLimitReached')),
-        ) : null,
-        shownPreview && h('div', { className: `${prefix}__credential-picker` },
-          h('h4', { tabIndex: -1, ref: previewHeading }, t(`credentialReview${target}`)),
-          h('p', { className: `${prefix}__summary`, role: 'status' }, shownPreview.summary),
-          h('div', { className: `${prefix}__actions` },
-            h(Button, { ...actionButton, disabled: syncDisabled, onClick: () => setPreview(null) }, t('credentialBack')),
-            h(Button, { ...actionButton, variant: 'primary', disabled: syncDisabled,
-              onClick: () => void request(shownPreview),
-            }, t(`credentialConfirm${target}`)),
-          ),
-        ),
-      ),
-    )
-  }
 
   return h('section', { className: prefix, 'aria-label': t('title') },
     h('style', null, styles),
@@ -560,6 +478,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
             }, t('retry')),
           ),
           entries !== undefined && !entries.length && h('p', { role: 'status' }, t('syncScopeEmpty')),
+          !entriesError && scopeNote && h('p', { className: `${prefix}__hint`, role: 'status' }, t(scopeNote)),
+          // 凭据行不显示具体值，只用同一套「勾选＝参与同步」的规则；勾掉写成本机规则，保存后生效。
           h(SelectionTree, { kind: 'localOnly', t, entries: nodes, values, stale: staleRules, rules: localOnly, disabled: fieldDisabled,
             labelledBy: `${prefix}-scope`, onChange: next => edit('localOnly', next),
           }),
@@ -577,6 +497,5 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       ),
     ),
     settingsActions(),
-    credentialActions(),
   )
 }

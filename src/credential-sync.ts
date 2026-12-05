@@ -1,87 +1,58 @@
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { DOCUMENT_VERSION, parseCredentialsDocument } from '@deepseek-ai/dsh-credentials-local'
 import type { CredentialsDocument } from '@deepseek-ai/dsh-credentials-local'
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { parseDocument, stringify } from 'yaml'
+import { parseDocument } from 'yaml'
 import { SyncError } from './error.ts'
 import { MAX_SNAPSHOT_BYTES } from './snapshot.ts'
-import type { SnapshotKey } from './snapshot.ts'
-import type { ManualSyncInput, ManualSyncResult } from './sync.ts'
-import { requireFileVersion } from './webdav.ts'
-import type { RemoteSnapshot, SnapshotTransport } from './webdav.ts'
+import type { SnapshotCredentials } from './snapshot.ts'
 
-const HEADER = Buffer.from('DSH-credential-sync/1\n')
-const IV_LENGTH = 12
-const TAG_LENGTH = 16
-const FILE_MARKER = '凭据文件'
-const OWN_RECORD_PREFIX = 'dsh-settings-sync/'
 const LOCAL_PARSE_ERROR = '无法解析本机凭据文件。请检查文件格式和版本。'
-const REMOTE_PARSE_ERROR = '无法读取远端凭据快照。请检查同步密钥和快照格式。'
-const CONFIRMATION_ERROR = '本机凭据文件、远端快照、同步目标或所选条目已变化。请重新预览。'
-const SELECTION_ERROR = '凭据选择无效或已不可用。请重新列出并选择凭据。'
-const SYNC_ERROR = '凭据同步未完成。请检查文件权限和 WebDAV 连接后重新预览。'
+const CONFIRMATION_ERROR = '本机凭据文件、远端快照或同步范围已变化。请重新预览。'
+const SYNC_ERROR = '凭据同步未完成。请检查文件权限后重新预览。'
+const SELECTION_ERROR = '凭据选择无效或已不可用。请重新预览。'
 const PATH_ERROR = '凭据文件路径不能使用符号链接，且必须指向普通文件。'
 const UTF8 = new TextDecoder('utf-8', { fatal: true })
 export const MAX_CREDENTIAL_SELECTION = 128
 
-type Entries = Pick<CredentialsDocument, 'refs' | 'records'>
+/** 本机凭据文件里参与合并的两段。 */
+export type CredentialEntries = Pick<CredentialsDocument, 'refs' | 'records'>
 
-interface CredentialEntryOptions {
-  direction: ManualSyncInput['direction']
-  transport: SnapshotTransport
-  key: SnapshotKey
+/** 一次凭据搬运的输入。远端那一侧就是整份同步快照里的凭据，不再有单独的加密文件。 */
+export interface CredentialSyncOptions {
+  /** 上传或下载。 */
+  direction: 'push' | 'pull'
+  /** 本机凭据文件路径。 */
   filename: string
-  protectedRefs: readonly string[]
+  /** 远端快照里的凭据。 */
+  saved: SnapshotCredentials
+  /** 本轮要搬的条目名字，由同步范围决定。 */
+  selection: readonly string[]
+  /** 摘要里怎么写条目；统一同步时会串上配置同步的写法。 */
+  describe?: (counts: { added: number; replaced: number }) => string
+  /** 和配置同步共用的上一轮运行开关，保证一次手动同步只跑一条。 */
+  running?: { current: boolean }
+  /** true 时只算计划、不写本机文件；预览阶段用。 */
+  dryRun?: boolean
   signal?: AbortSignal
 }
 
-interface CredentialSyncOptions extends CredentialEntryOptions, ManualSyncInput {
-  url: string
-  username?: string
-  channel: string
-  selection: readonly string[]
+/** 凭据搬运的结果：计数、更新后的远端凭据，以及要写回本机的文件内容。 */
+export interface CredentialOutcome {
+  summary: string
+  edited: boolean
+  /** 合并之后远端快照里的凭据；上传方向才变化。 */
+  saved: SnapshotCredentials
+  /** 合并之后本机凭据文件的内容；下载方向才变化。 */
+  file?: string
 }
 
-function encryptionKey(key: SnapshotKey) {
-  return createHmac('sha256', key).update(HEADER).digest()
-}
-
-export function encodeCredentialSnapshot(entries: Entries, key: SnapshotKey) {
-  let plaintext
-  try {
-    plaintext = stringify({ version: DOCUMENT_VERSION, refs: entries.refs, records: entries.records })
-    parseCredentialsDocument(plaintext, 'snapshot')
-  } catch {
-    throw new SyncError(REMOTE_PARSE_ERROR)
-  }
-  if (Buffer.byteLength(plaintext) + HEADER.length + IV_LENGTH + TAG_LENGTH > MAX_SNAPSHOT_BYTES) {
-    throw new SyncError('远端凭据快照超过 256 KiB。')
-  }
-  const iv = randomBytes(IV_LENGTH)
-  const cipher = createCipheriv('aes-256-gcm', encryptionKey(key), iv)
-  cipher.setAAD(HEADER)
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
-  return Buffer.concat([HEADER, iv, cipher.getAuthTag(), encrypted])
-}
-
-export function decodeCredentialSnapshot(bytes: Buffer, key: SnapshotKey): Entries {
-  try {
-    const offset = HEADER.length + IV_LENGTH + TAG_LENGTH
-    if (bytes.length <= offset || bytes.length > MAX_SNAPSHOT_BYTES ||
-        !bytes.subarray(0, HEADER.length).equals(HEADER)) throw new Error()
-    const decipher = createDecipheriv('aes-256-gcm', encryptionKey(key), bytes.subarray(HEADER.length, HEADER.length + IV_LENGTH))
-    decipher.setAAD(HEADER)
-    decipher.setAuthTag(bytes.subarray(HEADER.length + IV_LENGTH, offset))
-    const plaintext = Buffer.concat([decipher.update(bytes.subarray(offset)), decipher.final()])
-    const { refs, records } = parseCredentialsDocument(UTF8.decode(plaintext), 'snapshot')
-    return { refs, records }
-  } catch {
-    throw new SyncError(REMOTE_PARSE_ERROR)
-  }
+/** 没有外面传入的摘要写法时，单独用的默认文案。 */
+function defaultDescribe({ added, replaced }: { added: number; replaced: number }) {
+  return `新增 ${added} 项，覆盖同名凭据 ${replaced} 项。`
 }
 
 async function statIfPresent(path: string) {
@@ -109,7 +80,7 @@ async function readLocal(filename: string) {
     const before = await statIfPresent(filename)
     if (!before) return null
     if (!before.isFile()) throw new SyncError(PATH_ERROR)
-    // O_NOFOLLOW rejects a link swapped in after lstat. The inode check also protects platforms without it.
+    // O_NOFOLLOW 挡住 lstat 之后被换成软链的情况；inode 比对兜住不支持它的平台。
     const file = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
     try {
       const stat = await file.stat()
@@ -146,16 +117,22 @@ function parseLocal(bytes: Buffer | null) {
   }
 }
 
-function emptyEntries(): Entries {
-  return { refs: new Map(), records: new Map() }
-}
-
-function eligibleEntries(entries: Entries, protectedRefs: ReadonlySet<string>): Entries {
+function toEntries(credentials: SnapshotCredentials): CredentialEntries {
   return {
-    refs: new Map([...entries.refs].filter(([name]) => !protectedRefs.has(name))),
-    records: new Map([...entries.records].filter(([name]) => !name.startsWith(OWN_RECORD_PREFIX))),
+    refs: new Map(Object.entries(credentials.refs)),
+    records: new Map(Object.entries(credentials.records)) as CredentialEntries['records'],
   }
 }
+
+function toCredentials(entries: CredentialEntries): SnapshotCredentials {
+  return { refs: Object.fromEntries(entries.refs), records: Object.fromEntries(entries.records) }
+}
+
+/** 把条目转成同步范围里用的名字：`ref:名字` / `record:记录标识`，并排好序。 */
+export function credentialNames(entries: CredentialEntries): string[] {
+  return [...[...entries.refs.keys()].map(name => `ref:${name}`), ...[...entries.records.keys()].map(name => `record:${name}`)].sort()
+}
+
 
 function normalizeSelection(selection: readonly string[]) {
   if (!Array.isArray(selection) || selection.length === 0 || selection.length > MAX_CREDENTIAL_SELECTION) {
@@ -169,15 +146,15 @@ function normalizeSelection(selection: readonly string[]) {
   return [...unique].sort()
 }
 
-function selectEntries(entries: Entries, selection: readonly string[]): Entries {
+function selectEntries(entries: CredentialEntries, selection: readonly string[]): CredentialEntries {
   const names = new Set(selection)
-  const refs = new Map([...entries.refs].filter(([name]) => names.has(`ref:${name}`)))
-  const records = new Map([...entries.records].filter(([name]) => names.has(`record:${name}`)))
+  const refs = new Map([...entries.refs].filter(([key]) => names.has(`ref:${key}`)))
+  const records = new Map([...entries.records].filter(([key]) => names.has(`record:${key}`)))
   if (refs.size + records.size !== names.size) throw new SyncError(SELECTION_ERROR)
   return { refs, records }
 }
 
-function planMerge(source: Entries, destination: Entries) {
+function planMerge(source: CredentialEntries, destination: CredentialEntries) {
   let added = 0
   let replaced = 0
   function changes<T>(incoming: Map<string, T>, existing: Map<string, T>) {
@@ -194,13 +171,13 @@ function planMerge(source: Entries, destination: Entries) {
   return { added, replaced, edits }
 }
 
-function mergeEntries(destination: Entries, edits: Entries): Entries {
+function mergeEntries(destination: CredentialEntries, edits: CredentialEntries): CredentialEntries {
   return { refs: new Map([...destination.refs, ...edits.refs]), records: new Map([...destination.records, ...edits.records]) }
 }
 
-function renderLocal(text: string, local: Entries, edits: Entries) {
+function renderLocal(text: string, local: CredentialEntries, edits: CredentialEntries) {
   try {
-    // Preserve local comments and nodes the official provider does not read, including large integers.
+    // 保留本机文件里的注释和官方读取器不读的字段，大整数也照原样。
     const tree = parseDocument(text, { intAsBigInt: true })
     const foreignEntries = (value: Record<string, unknown> | null) => Object.entries(value ?? {})
       .filter(([key]) => !['version', 'refs', 'records'].includes(key))
@@ -212,7 +189,7 @@ function renderLocal(text: string, local: Entries, edits: Entries) {
     }
     const rendered = tree.toString()
     const { refs, records } = parseCredentialsDocument(rendered, 'local')
-    // Reject alias side effects on paths outside the previewed changes.
+    // 别名可能顺带改到预览之外的地方，这里整段比对一遍。
     if (!isDeepStrictEqual({ refs, records }, mergeEntries(local, edits)) ||
         !isDeepStrictEqual(foreign, foreignEntries(parseDocument(rendered, { intAsBigInt: true }).toJS()))) throw new Error()
     return rendered
@@ -221,44 +198,18 @@ function renderLocal(text: string, local: Entries, edits: Entries) {
   }
 }
 
-function confirmToken(secret: Buffer, options: CredentialSyncOptions, filename: string, protectedRefs: ReadonlySet<string>,
-  selection: readonly string[], local: Buffer | null, remote: RemoteSnapshot | null) {
-  const metadata = [options.channel, options.direction, options.url, options.username, filename,
-    [...protectedRefs].sort(), selection, local?.length ?? null, remote?.bytes.length ?? null, remote?.etag]
-  return createHmac('sha256', secret).update(JSON.stringify(metadata) + '\n').update(options.key)
-    .update(local ?? Buffer.alloc(0)).update(remote?.bytes ?? Buffer.alloc(0)).digest()
-}
-
-function matchesConfirmation(token: Buffer, confirmation: string) {
-  return /^[0-9a-f]{64}$/.test(confirmation) && timingSafeEqual(token, Buffer.from(confirmation, 'hex'))
-}
-
 function checkSignal(signal: AbortSignal | undefined) {
   if (signal?.aborted) throw new SyncError('凭据同步已取消。请重新预览。')
 }
 
-function checkDirection(direction: ManualSyncInput['direction']) {
-  if (direction !== 'push' && direction !== 'pull') throw new SyncError('请选择凭据上传或下载。')
-}
-
-export async function listCredentialEntries(options: CredentialEntryOptions): Promise<string[]> {
-  const { direction, filename, transport, key, signal } = options
-  checkDirection(direction)
+/** 读出某个方向的来源端凭据：上传看本机文件，下载看远端快照里的那一份。 */
+export async function readCredentialSource(options: { direction: 'push' | 'pull'; filename: string;
+  saved: SnapshotCredentials; signal?: AbortSignal }) {
+  const { direction, filename, saved, signal } = options
   checkSignal(signal)
-  const protectedRefs = new Set(options.protectedRefs)
   try {
-    let source: Entries
-    if (direction === 'push') {
-      const local = await readLocal(resolve(filename))
-      checkSignal(signal)
-      source = parseLocal(local).entries
-    } else {
-      const remote = await transport.read()
-      checkSignal(signal)
-      source = remote ? decodeCredentialSnapshot(remote.bytes, key) : emptyEntries()
-    }
-    const { refs, records } = eligibleEntries(source, protectedRefs)
-    return [...[...refs.keys()].map(name => `ref:${name}`), ...[...records.keys()].map(name => `record:${name}`)].sort()
+    const entries = direction === 'push' ? parseLocal(await readLocal(resolve(filename))).entries : toEntries(saved)
+    return { entries }
   } catch (error) {
     if (error instanceof SyncError) throw error
     checkSignal(signal)
@@ -266,67 +217,53 @@ export async function listCredentialEntries(options: CredentialEntryOptions): Pr
   }
 }
 
-export function createCredentialSync() {
-  const confirmationSecret = randomBytes(32)
-  let running = false
+/**
+ * 跑一次凭据搬运：从本机凭据文件或远端快照里挑出选中的条目，合进另一边。
+ * 远端那一侧只是内存里的凭据，写进加密快照由调用方统一做，这里不碰网络。
+ */
+export function createCredentialSync(shared?: { current: boolean }) {
+  const busy = shared ?? { current: false }
 
-  return async function run(options: CredentialSyncOptions): Promise<ManualSyncResult> {
-    const { confirmation, direction, transport, key, signal } = options
-    checkDirection(direction)
-    if (running) throw new SyncError('上一轮凭据同步还在运行。请等它结束后重新预览。')
-    running = true
+  return async function run(options: CredentialSyncOptions): Promise<CredentialOutcome> {
+    const { direction, filename: rawFilename, saved, signal } = options
+    if (busy.current) throw new SyncError('上一轮同步还在运行。请等它结束后重新预览。')
+    busy.current = true
     try {
       checkSignal(signal)
+      if (direction !== 'push' && direction !== 'pull') throw new SyncError('请选择上传或下载。')
       const selection = normalizeSelection(options.selection)
-      const filename = resolve(options.filename)
-      const protectedRefs = new Set(options.protectedRefs)
-      const remote = await transport.read()
-      checkSignal(signal)
-      if (remote && remote.bytes.length > MAX_SNAPSHOT_BYTES) throw new SyncError(REMOTE_PARSE_ERROR)
-      async function sync(): Promise<ManualSyncResult> {
+      const filename = resolve(rawFilename)
+      async function plan(): Promise<CredentialOutcome> {
         checkSignal(signal)
         const local = await readLocal(filename)
-        const token = confirmToken(confirmationSecret, options, filename, protectedRefs, selection, local, remote)
-        if (confirmation !== undefined && !matchesConfirmation(token, confirmation)) throw new SyncError(CONFIRMATION_ERROR)
-        if (!remote && direction === 'pull') throw new SyncError(SELECTION_ERROR)
         const { text, entries: stored } = parseLocal(local)
-        const saved = remote ? decodeCredentialSnapshot(remote.bytes, key) : emptyEntries()
-        const source = selectEntries(eligibleEntries(direction === 'push' ? stored : saved, protectedRefs), selection)
-        const target = direction === 'push' ? saved : stored
+        const remote = toEntries(saved)
+        const source = selectEntries(direction === 'push' ? stored : remote, selection)
+        const target = direction === 'push' ? remote : stored
         const { added, replaced, edits } = planMerge(source, target)
-        if (added + replaced === 0) return { summary: '没有需要同步的凭据。', changed: [], applied: [] }
-        if (direction === 'push') requireFileVersion(remote)
-        const changed = [FILE_MARKER]
-        const counts = `新增 ${added} 项，覆盖同名凭据 ${replaced} 项。`
-        const output = direction === 'push' ? encodeCredentialSnapshot(mergeEntries(target, edits), key) : renderLocal(text, stored, edits)
-        if (typeof output === 'string' && Buffer.byteLength(output) > MAX_SNAPSHOT_BYTES) {
+        const summary = (options.describe ?? defaultDescribe)({ added, replaced })
+        const merged = mergeEntries(target, edits)
+        const file = direction === 'push' ? undefined : renderLocal(text, stored, edits)
+        if (file !== undefined && Buffer.byteLength(file) > MAX_SNAPSHOT_BYTES) {
           throw new SyncError('合并后的本机凭据文件超过 256 KiB。')
         }
-        if (confirmation === undefined) {
-          const action = direction === 'push' ? '将合并到远端凭据快照。' : '将合并到本机凭据文件。同步不会保留覆盖前的值。'
-          return {
-            summary: `${action}${counts}请确认后再应用。`, changed, applied: [], confirmation: token.toString('hex'),
-            credentialCounts: { added, replaced },
-          }
-        }
-        checkSignal(signal)
-        if (typeof output !== 'string') await transport.write(output, remote)
-        else {
-          const latest = await readLocal(filename)
-          if (latest === null ? local !== null : local === null || !latest.equals(local)) {
-            throw new SyncError(CONFIRMATION_ERROR)
-          }
-          checkSignal(signal)
-          await writeFileAtomic(filename, output, { mode: 0o600, dirMode: 0o700 })
-        }
-        return { summary: `已${direction === 'push' ? '上传' : '下载'}凭据。${counts}`, changed, applied: changed }
+        return { summary, edited: added + replaced > 0, saved: toCredentials(merged), file }
       }
-      if (direction !== 'pull' || confirmation === undefined) return await sync()
-      // Finish the WebDAV request before taking the lock shared with the local provider.
-      if (!await checkParents(filename)) throw new SyncError('本机凭据文件所在目录不存在。')
-      const lock = await statIfPresent(`${filename}.lock`)
-      if (lock && (!lock.isFile() || lock.size > 64)) throw new SyncError('本机凭据文件的写入锁无效。')
-      return await withFileLock(filename, sync, { signal, waitMs: 30_000 })
+      if (direction === 'pull') {
+        // 写本机文件时，先拿 DSH 本地凭据存储用的那把锁，再确认内容没变。
+        if (!await checkParents(filename)) throw new SyncError('本机凭据文件所在目录不存在。')
+        const lock = await statIfPresent(`${filename}.lock`)
+        if (lock && (!lock.isFile() || lock.size > 64)) throw new SyncError('本机凭据文件的写入锁无效。')
+        return await withFileLock(filename, async () => {
+          const outcome = await plan()
+          if (outcome.file !== undefined && !options.dryRun) {
+            checkSignal(signal)
+            await writeFileAtomic(filename, outcome.file, { mode: 0o600, dirMode: 0o700 })
+          }
+          return outcome
+        }, { signal, waitMs: 30_000 })
+      }
+      return await plan()
     } catch (error) {
       if (error instanceof SyncError) throw error
       checkSignal(signal)
@@ -334,7 +271,7 @@ export function createCredentialSync() {
         ? '本机凭据文件正在写入。请等写入结束后重新预览。'
         : SYNC_ERROR)
     } finally {
-      running = false
+      busy.current = false
     }
   }
 }

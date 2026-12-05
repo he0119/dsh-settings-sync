@@ -7,7 +7,7 @@ import type { PatchAccess } from '../src/sync.ts'
 import { stripPaths, stripWhere } from '../src/patch-view.ts'
 import type { PatchConfig } from '../src/patch-view.ts'
 import type { SnapshotTransport } from '../src/webdav.ts'
-import { snapshotUrl } from '../src/webdav.ts'
+import { snapshotUrl, syncDirectoryUrl, webdav } from '../src/webdav.ts'
 
 const key = Buffer.alloc(32, 1)
 
@@ -40,7 +40,7 @@ test('upload keeps entries the other device added and writes every selected entr
   }
   const other = { locale: { preference: 'en' } }
   const { access } = fixture(local)
-  const remote = transport(encodeSnapshot(new Map(Object.entries(other)), key))
+  const remote = transport(encodeSnapshot({ entries: new Map(Object.entries(other)), credentials: { refs: {}, records: {} } }, key))
   const sync = createSync(access)
   const args = { direction: 'push' as const, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport }
 
@@ -52,7 +52,7 @@ test('upload keeps entries the other device added and writes every selected entr
 
   const result = await sync({ ...args, confirmation: preview.confirmation })
   assert.deepEqual(result.applied.sort(), preview.changed.sort())
-  const saved = decodeSnapshot(remote.state.bytes as Buffer, key)
+  const saved = decodeSnapshot(remote.state.bytes as Buffer, key).entries
   assert.deepEqual([...saved.keys()].sort(), ['aperture', 'locale', 'ui-theme'])
   assert.equal((saved.get('locale') as PatchConfig).preference, 'en')
 })
@@ -72,7 +72,7 @@ test('download merges into the patch and leaves keys marked local-only alone', a
   }
   const filter = (config: PatchConfig) => stripPaths(config, [['sync', 'machineId'], ['sync', 'mapping']])
   const { access, files, written } = fixture(local)
-  const remote = transport(encodeSnapshot(new Map(Object.entries(incoming)), key))
+  const remote = transport(encodeSnapshot({ entries: new Map(Object.entries(incoming)), credentials: { refs: {}, records: {} } }, key))
   const sync = createSync(access)
   const args = { direction: 'pull' as const, url: 'https://dav.test/settings.bin', key, access,
     transport: remote.transport, filter }
@@ -107,10 +107,10 @@ test('automatic sync copies one-sided changes and reports conflicts', async () =
     'ui-theme': { preference: 'dark' },
     'dsh-notifications': { soundEnabled: true },
   })
-  const remote = transport(encodeSnapshot(new Map<string, PatchConfig>([
+  const remote = transport(encodeSnapshot({ entries: new Map<string, PatchConfig>([
     ['ui-theme', { preference: 'dark' }],
     ['dsh-notifications', { soundEnabled: true }],
-  ]), key))
+  ]), credentials: { refs: {}, records: {} } }, key))
   const sync = createSync(access)
   const args = { direction: 'auto' as const, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport }
 
@@ -126,34 +126,75 @@ test('automatic sync copies one-sided changes and reports conflicts', async () =
   assert.equal(remote.state.writes, calls + 1)
 
   // 远端改另一处：自动下载。
-  const saved = decodeSnapshot(remote.state.bytes as Buffer, key)
+  const saved = new Map(decodeSnapshot(remote.state.bytes as Buffer, key).entries)
   saved.set('dsh-notifications', { soundEnabled: false })
-  remote.state.bytes = encodeSnapshot(saved, key)
+  remote.state.bytes = encodeSnapshot({ entries: saved, credentials: { refs: {}, records: {} } }, key)
   assert.match((await sync(args)).summary, /上传 0 项，下载 1 项/)
   assert.deepEqual(files.get('dsh-notifications'), { soundEnabled: false })
 
   // 两边改成不同值：交给人工确认。
   files.set('ui-theme', { preference: 'dark' })
   saved.set('ui-theme', { preference: 'system' })
-  remote.state.bytes = encodeSnapshot(saved, key)
+  remote.state.bytes = encodeSnapshot({ entries: saved, credentials: { refs: {}, records: {} } }, key)
   assert.match((await sync(args)).summary, /需要手动确认：ui-theme:preference/)
 })
 
 test('old snapshots, tampered snapshots and oversized patches are refused', async () => {
   const legacy = Buffer.from('DSH-settings-sync/1\n' + 'x'.repeat(64))
   assert.throws(() => decodeSnapshot(legacy, key), /旧版本/)
-  const bytes = encodeSnapshot(new Map([['ui-theme', { preference: 'dark' }]]), key)
+  const bytes = encodeSnapshot({ entries: new Map([['ui-theme', { preference: 'dark' }]]), credentials: { refs: {}, records: {} } }, key)
   const tampered = Buffer.from(bytes)
   tampered[tampered.length - 1] ^= 32
   assert.throws(() => decodeSnapshot(tampered, key), /无法读取远端快照/)
   assert.throws(() => decodeSnapshot(bytes, Buffer.alloc(32)), /无法读取远端快照/)
   const huge = new Map([['ui-theme', { preference: 'a'.repeat(256 * 1024) }]])
-  assert.throws(() => encodeSnapshot(huge, key), /超过 256 KiB/)
+  assert.throws(() => encodeSnapshot({ entries: huge, credentials: { refs: {}, records: {} } }, key), /超过 256 KiB/)
 })
 
-test('accepts both a WebDAV directory and an existing sync file', () => {
-  assert.equal(snapshotUrl('https://dav.example.test/config/').href, 'https://dav.example.test/config/dsh-settings.bin')
-  assert.equal(snapshotUrl('https://dav.example.test/custom.bin').href, 'https://dav.example.test/custom.bin')
+test('填的地址是上级目录，插件在它下面自建一层再放快照', () => {
+  assert.equal(syncDirectoryUrl('https://dav.example.test/dav').href, 'https://dav.example.test/dav/dsh-settings-sync/')
+  assert.equal(syncDirectoryUrl('https://dav.example.test/dav/').href, 'https://dav.example.test/dav/dsh-settings-sync/')
+  assert.equal(snapshotUrl('https://dav.example.test/dav').href, 'https://dav.example.test/dav/dsh-settings-sync/dsh-settings.bin')
+  assert.equal(snapshotUrl('https://dav.example.test/').href, 'https://dav.example.test/dsh-settings-sync/dsh-settings.bin')
+  assert.throws(() => snapshotUrl('http://dav.example.test/dav'), /请输入 HTTPS 地址/)
+  assert.throws(() => snapshotUrl('https://user:pw@dav.example.test/dav'), /请输入 HTTPS 地址/)
+  assert.throws(() => snapshotUrl('https://dav.example.test/dav?a=1'), /请输入 HTTPS 地址/)
+})
+
+test('第一次写入遇到 409 时先建出自己那层目录，再重试一次', async () => {
+  const calls: { method: string; path: string; headers: Record<string, string> }[] = []
+  let putAttempts = 0
+  const fetcher = async (target: string | URL, options: { method?: string; headers: Record<string, string> }) => {
+    const url = new URL(String(target))
+    calls.push({ method: options.method ?? 'GET', path: url.pathname, headers: options.headers })
+    if (options.method === 'MKCOL') return new Response(null, { status: 201 })
+    if (options.method === 'PUT') {
+      putAttempts += 1
+      // 第一次说目录不存在，建完之后成功。
+      return new Response(null, { status: putAttempts === 1 ? 409 : 201 })
+    }
+    return new Response(null, { status: 404 })
+  }
+  const directory = syncDirectoryUrl('https://dav.example.test/dav')
+  const client = webdav(snapshotUrl('https://dav.example.test/dav'), { directory, fetcher })
+  await client.write(Buffer.from('x'), null)
+  assert.deepEqual(calls.map(call => `${call.method} ${call.path}`), [
+    'PUT /dav/dsh-settings-sync/dsh-settings.bin',
+    'MKCOL /dav/',
+    'MKCOL /dav/dsh-settings-sync/',
+    'PUT /dav/dsh-settings-sync/dsh-settings.bin',
+  ])
+  assert.equal(putAttempts, 2)
+})
+
+test('建目录被拒绝时如实报错，不重试写入', async () => {
+  const fetcher = async (_target: string | URL, options: { method?: string }) => {
+    if (options.method === 'MKCOL') return new Response(null, { status: 403 })
+    return new Response(null, { status: 409 })
+  }
+  const directory = syncDirectoryUrl('https://dav.example.test/dav')
+  const client = webdav(snapshotUrl('https://dav.example.test/dav'), { directory, fetcher })
+  await assert.rejects(client.write(Buffer.from('x'), null), /不允许在这个位置建同步文件夹/)
 })
 
 test('local-only filters never reach the snapshot', async () => {
@@ -167,7 +208,7 @@ test('local-only filters never reach the snapshot', async () => {
   const preview = await sync(args)
   assert.deepEqual(preview.changed, ['session-manager:sync.url'])
   await sync({ ...args, confirmation: preview.confirmation })
-  const saved = decodeSnapshot(remote.state.bytes as Buffer, key)
+  const saved = decodeSnapshot(remote.state.bytes as Buffer, key).entries
   assert.deepEqual(saved.get('session-manager'), { sync: { url: 'http://here.test' } })
 })
 
@@ -178,11 +219,94 @@ test('a pull reports the entries it could not write', async () => {
     write: async () => { throw new SyncError('本机没有条目「locale」。') },
   }
   const incoming = new Map([['locale', { preference: 'en' }]])
-  const remote = transport(encodeSnapshot(incoming, key))
+  const remote = transport(encodeSnapshot({ entries: incoming, credentials: { refs: {}, records: {} } }, key))
   const sync = createSync(failing)
   const args = { direction: 'pull' as const, url: 'https://dav.test/settings.bin', key, access: failing, transport: remote.transport }
   const preview = await sync(args)
   const result = await sync({ ...args, confirmation: preview.confirmation })
   assert.deepEqual(result.applied, [])
   assert.match(result.summary, /同步停在「locale」/)
+})
+
+test('手动同步把配置和凭据放在同一次预览里，确认值绑定两边', async () => {
+  const local = { 'ui-theme': { preference: 'dark' } }
+  const { access } = fixture(local)
+  const remote = transport()
+  const credentialWrites: boolean[] = []
+  const credentials = async ({ dryRun }: { dryRun: boolean }) => {
+    if (!dryRun) credentialWrites.push(true)
+    return { summary: '凭据：新增 1 项，覆盖同名凭据 0 项。', edited: true, saved: { refs: { A_KEY: 'secret-a' }, records: {} } }
+  }
+  const sync = createSync(access)
+  const args = { direction: 'push' as const, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, credentials }
+
+  const preview = await sync(args)
+  assert.match(preview.summary, /将上传到远端 1 项配置/)
+  assert.match(preview.summary, /凭据：新增 1 项/)
+  assert.match(preview.summary, /请确认后再应用。$/)
+  assert.deepEqual([...preview.changed].sort(), ['ui-theme:preference', '凭据文件'])
+  assert.ok(preview.confirmation)
+  assert.match(preview.confirmation, /^[0-9a-f]{64}$/)
+  assert.equal(remote.state.writes, 0)
+  assert.deepEqual(credentialWrites, [])
+
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual([...result.applied].sort(), ['ui-theme:preference', '凭据文件'])
+  assert.equal(remote.state.writes, 1)
+  assert.deepEqual(credentialWrites, [true])
+})
+
+test('确认值对不上时配置和凭据都不写', async () => {
+  const { access } = fixture({ 'ui-theme': { preference: 'dark' } })
+  const remote = transport()
+  const credentialWrites: boolean[] = []
+  const credentials = async ({ dryRun }: { dryRun: boolean }) => {
+    if (!dryRun) credentialWrites.push(true)
+    return { summary: '凭据：新增 1 项，覆盖同名凭据 0 项。', edited: true, saved: { refs: { A_KEY: 'secret-a' }, records: {} } }
+  }
+  const sync = createSync(access)
+  const args = { direction: 'push' as const, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, credentials }
+  await sync(args)
+  await assert.rejects(sync({ ...args, confirmation: 'c'.repeat(64) }), /请重新预览/)
+  assert.equal(remote.state.writes, 0)
+  assert.deepEqual(credentialWrites, [])
+})
+
+test('只有凭据要搬时预览也说清楚，配置这一边保持不动', async () => {
+  const seed = encodeSnapshot({ entries: new Map([['ui-theme', { preference: 'dark' }]]), credentials: { refs: {}, records: {} } }, key)
+  const { access } = fixture({ 'ui-theme': { preference: 'dark' } })
+  const remote = transport(seed)
+  const credentials = async () => ({ summary: '凭据：新增 2 项，覆盖同名凭据 0 项。', edited: true,
+    saved: { refs: { A_KEY: 'secret-a', B_KEY: 'secret-b' }, records: {} } })
+  const sync = createSync(access)
+  const preview = await sync({ direction: 'push' as const, url: 'https://dav.test/settings.bin', key, access,
+    transport: remote.transport, credentials })
+  assert.match(preview.summary, /没有需要同步的配置/)
+  assert.match(preview.summary, /凭据：新增 2 项/)
+  assert.deepEqual(preview.changed, ['凭据文件'])
+})
+
+test('自动同步不搬凭据，只提示还有几项要手动处理', async () => {
+  const { access } = fixture({ 'ui-theme': { preference: 'dark' } })
+  const remote = transport(encodeSnapshot({ entries: new Map([['ui-theme', { preference: 'dark' }]]), credentials: { refs: {}, records: {} } }, key))
+  let credentialCalls = 0
+  const sync = createSync(access)
+  const args = { direction: 'auto' as const, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport,
+    credentials: async () => { credentialCalls += 1; return null },
+    pendingCredentials: async () => ['ref:A_KEY', 'record:testing/api'] }
+  const result = await sync(args)
+  assert.match(result.summary, /自动同步上传 0 项，下载 0 项。另有 2 项凭据有变化，凭据只随手动同步搬运/)
+  assert.match(result.summary, /另有 2 项凭据有变化/)
+  assert.deepEqual(result.credentialsPending, ['ref:A_KEY', 'record:testing/api'])
+  assert.equal(credentialCalls, 0)
+})
+
+test('没有凭据要处理时预览里不出现凭据那一行', async () => {
+  const { access } = fixture({ 'ui-theme': { preference: 'dark' } })
+  const remote = transport()
+  const sync = createSync(access)
+  const preview = await sync({ direction: 'push' as const, url: 'https://dav.test/settings.bin', key, access,
+    transport: remote.transport, credentials: async () => null })
+  assert.doesNotMatch(preview.summary, /凭据/)
+  assert.deepEqual(preview.changed, ['ui-theme:preference'])
 })
