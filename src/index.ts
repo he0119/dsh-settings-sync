@@ -107,7 +107,12 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       values[node] = ''
       leaves.push([CREDENTIAL_ENTRY, stripCredentialTag(name)])
     }
-    entries.sort()
+    // 凭据置顶：它是这次改动里新增的一类，用户最先要确认的就是它。
+    entries.sort((left, right) => {
+      const leftTop = left.startsWith(`${CREDENTIAL_ENTRY}:`) ? 0 : 1
+      const rightTop = right.startsWith(`${CREDENTIAL_ENTRY}:`) ? 0 : 1
+      return leftTop - rightTop || (left < right ? -1 : left > right ? 1 : 0)
+    })
     return { entries, values, stale: staleRules(config.sync.localOnly.get(), leaves) }
   }
 
