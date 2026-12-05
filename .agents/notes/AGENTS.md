@@ -31,3 +31,4 @@
 - [配置同步与确认](implemented/architecture/2026-11-29-sync-rules.md)
 - [按配置补丁同步](implemented/architecture/2026-12-04-profile-patch-sync.md)
 - [凭据文件同步](implemented/architecture/2026-12-01-credentials-sync.md)
+- [同步范围读取失败时显示原因](implemented/bug-fix/2026-12-05-scope-list-error-copy.md)

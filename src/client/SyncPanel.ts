@@ -56,6 +56,11 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
+/** 宿主写明的失败原因；响应不是约定的 JSON 时用页面自己的兜底文案。 */
+function failureText(result: unknown, fallback: string): string {
+  return isObject(result) && typeof result.error === 'string' ? result.error : fallback
+}
+
 function sameChoices(first: readonly string[], second: readonly string[]) {
   if (first === second) return true
   const choices = new Set(first)
@@ -112,7 +117,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const [entries, setEntries] = useState<string[] | undefined>(undefined)
   const [values, setValues] = useState<Record<string, string>>({})
   const [staleRules, setStaleRules] = useState<string[]>([])
-  const [entriesError, setEntriesError] = useState(false)
+  // 列范围失败时显示宿主说清的原因；拿不到原因才用这句兜底。
+  const [entriesError, setEntriesError] = useState<string | null>(null)
   // 范围列表为什么没列全；只给排查用，不挡住配置同步。
   const [scopeNote, setScopeNote] = useState<'scopeListInvalid' | 'scopeListPartial' | null>(null)
   const [entriesAttempt, setEntriesAttempt] = useState(0)
@@ -159,7 +165,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   useEffect(() => {
     let disposed = false
     const controller = new AbortController()
-    setEntriesError(false)
+    setEntriesError(null)
     setScopeNote(null)
     void (async () => {
       try {
@@ -169,7 +175,11 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           body: JSON.stringify({ direction: 'push', scope: 'settings', action: 'list' }),
         })
         const result: unknown = await response.json()
-        if (!response.ok || !isObject(result) || !Array.isArray(result.entries) ||
+        if (!response.ok) {
+          if (!disposed) { setEntries(undefined); setEntriesError(failureText(result, t('syncScopeFailed'))) }
+          return
+        }
+        if (!isObject(result) || !Array.isArray(result.entries) ||
           !result.entries.every(entry => typeof entry === 'string')) throw new Error('Invalid scope list')
         const listed = isObject(result.values)
           ? Object.fromEntries(Object.entries(result.values).filter(([, value]) => typeof value === 'string')) as Record<string, string>
@@ -180,7 +190,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         // 宿主因为读不到凭据文件会把凭据行丢掉，这不代表配置也读不出来；这里只记下原因，不整片报错。
         if (!disposed && !controller.signal.aborted) {
           setEntries(undefined)
-          setEntriesError(true)
+          setEntriesError(t('syncScopeFailed'))
           setScopeNote(error instanceof SyntaxError ? 'scopeListInvalid' : 'scopeListPartial')
         }
       }
@@ -334,8 +344,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       const result: unknown = await response.json()
       if (!mounted.current || controller.signal.aborted) return
       if (!response.ok) {
-        const text = isObject(result) && typeof result.error === 'string' ? result.error : t('requestFailed')
-        setFeedback({ ...target, error: true, text })
+        setFeedback({ ...target, error: true, text: failureText(result, t('requestFailed')) })
         return
       }
       if (!isObject(result) || typeof result.summary !== 'string') throw new Error('Invalid sync response')
@@ -472,7 +481,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           h('p', { className: `${prefix}__hint` }, t('syncScopeHint')),
           entries === undefined && !entriesError && h('p', { role: 'status' }, t('syncScopeLoading')),
           entriesError && h('div', { className: `${prefix}__actions` },
-            h('p', { role: 'alert' }, t('syncScopeFailed')),
+            h('p', { role: 'alert' }, entriesError),
             h(Button, { type: 'button', size: 'sm', variant: 'outline',
               onClick: () => { setEntries(undefined); setEntriesAttempt(value => value + 1) },
             }, t('retry')),
