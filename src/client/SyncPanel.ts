@@ -113,6 +113,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const [values, setValues] = useState<Record<string, string>>({})
   const [staleRules, setStaleRules] = useState<string[]>([])
   const [entriesError, setEntriesError] = useState(false)
+  // 范围列表为什么没列全；只给排查用，不挡住配置同步。
+  const [scopeNote, setScopeNote] = useState<'scopeListInvalid' | 'scopeListPartial' | null>(null)
   const [entriesAttempt, setEntriesAttempt] = useState(0)
   const [password, setPassword] = useState('')
   const [syncKey, setSyncKey] = useState('')
@@ -158,6 +160,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     let disposed = false
     const controller = new AbortController()
     setEntriesError(false)
+    setScopeNote(null)
     void (async () => {
       try {
         const response = await fetch(endpoint, {
@@ -173,8 +176,13 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           : {}
         const stale = Array.isArray(result.stale) ? result.stale.filter((rule): rule is string => typeof rule === 'string') : []
         if (!disposed) { setEntries([...new Set(result.entries as string[])]); setValues(listed); setStaleRules(stale) }
-      } catch {
-        if (!disposed && !controller.signal.aborted) { setEntries(undefined); setEntriesError(true) }
+      } catch (error) {
+        // 宿主因为读不到凭据文件会把凭据行丢掉，这不代表配置也读不出来；这里只记下原因，不整片报错。
+        if (!disposed && !controller.signal.aborted) {
+          setEntries(undefined)
+          setEntriesError(true)
+          setScopeNote(error instanceof SyntaxError ? 'scopeListInvalid' : 'scopeListPartial')
+        }
       }
     })()
     return () => { disposed = true; controller.abort() }
@@ -478,6 +486,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
             }, t('retry')),
           ),
           entries !== undefined && !entries.length && h('p', { role: 'status' }, t('syncScopeEmpty')),
+          !entriesError && scopeNote && h('p', { className: `${prefix}__hint`, role: 'status' }, t(scopeNote)),
           // 凭据行不显示具体值，只用同一套「勾选＝参与同步」的规则；勾掉写成本机规则，保存后生效。
           h(SelectionTree, { kind: 'localOnly', t, entries: nodes, values, stale: staleRules, rules: localOnly, disabled: fieldDisabled,
             labelledBy: `${prefix}-scope`, onChange: next => edit('localOnly', next),
