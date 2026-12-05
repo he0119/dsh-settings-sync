@@ -7,7 +7,7 @@ import { credentialKey, credentialRef, resolveCredentialRef } from '@deepseek-ai
 import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentials-local'
 import Schema from '@deepseek-ai/schemastery'
 import { SyncError } from './error.ts'
-import { createCredentialSync, credentialNames, eligibleEntries, readCredentialSource } from './credential-sync.ts'
+import { createCredentialSync, credentialNames, readCredentialSource } from './credential-sync.ts'
 import { localOnlyState, nodeId, staleRules } from './local-only.ts'
 import { flattenConfig, previewValue, splitKey, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
 import type { PatchConfig } from './patch-view.ts'
@@ -179,22 +179,20 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     // 凭据文件只在能确认是本机凭据存储时才有意义；本地那一段远端部分来自同一份加密快照。
     const provider = ctx.get('credentials')
     const credentialStore = provider instanceof LocalCredentialProvider ? resolveSpec(provider.config).filename : undefined
-    const protectedRefs = [ref, passwordRef.get().trim(), passwordEnv.get().trim(), keyEnv.get(),
-      'DSH_SETTINGS_SYNC_PASSWORD', 'DSH_SETTINGS_SYNC_KEY']
-    /** 这会儿在同步范围里、又不属于保护名单的凭据名字；统一同步只搬这些。 */
+    /** 这会儿在同步范围里的凭据名字；统一同步只搬这些。 */
     const scopedNames = (saved: SnapshotCredentials) => {
       const state = localOnlyState(localOnly.get())
       const entries = {
         refs: new Map(Object.entries(saved.refs)),
         records: new Map(Object.entries(saved.records)),
       } as Parameters<typeof scopeCredentialNames>[0]
-      return scopeCredentialNames(entries, new Set(protectedRefs), state)
+      return scopeCredentialNames(entries, state)
     }
     const readSource = async (direction: 'push' | 'pull', saved: SnapshotCredentials, runSignal?: AbortSignal) => {
       if (!credentialStore) throw new SyncError('凭据同步需要 DSH 的本地凭据存储。')
       const { entries } = await readCredentialSource({ direction, filename: credentialStore, saved,
-        protectedRefs, signal: runSignal ?? signal })
-      return credentialNames(eligibleEntries(entries, new Set(protectedRefs)))
+        signal: runSignal ?? signal })
+      return credentialNames(entries)
     }
     /** 读远端快照里的凭据；远端还没有快照时就是空的一本。 */
     const remoteCredentials = async (): Promise<SnapshotCredentials> => {

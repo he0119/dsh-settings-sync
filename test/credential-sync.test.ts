@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
-import { createCredentialSync, credentialNames, eligibleEntries, readCredentialSource } from '../src/credential-sync.ts'
+import { createCredentialSync, credentialNames, readCredentialSource } from '../src/credential-sync.ts'
 import { decodeSnapshot, encodeSnapshot, MAX_SNAPSHOT_BYTES } from '../src/snapshot.ts'
 import type { SnapshotCredentials } from '../src/snapshot.ts'
 
@@ -18,7 +18,6 @@ const toCredentials = (text: string): SnapshotCredentials => {
   const { refs, records } = parse(text)
   return { refs: Object.fromEntries(refs), records: Object.fromEntries(records) }
 }
-const protectedRefs = ['SYNC_KEY', 'DAV_PASSWORD']
 
 async function fixture(t: TestContext, local?: string, saved: SnapshotCredentials = toCredentials(sample)) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'dsh-credential-sync-test-'))
@@ -27,7 +26,7 @@ async function fixture(t: TestContext, local?: string, saved: SnapshotCredential
   if (local !== undefined) await writeFile(filename, local, { mode: 0o600 })
   return {
     directory, filename, run: createCredentialSync(),
-    args: { filename, saved, protectedRefs, selection: ['ref:FAKE_KEY'] },
+    args: { filename, saved, selection: ['ref:FAKE_KEY'] },
   }
 }
 
@@ -95,16 +94,17 @@ test('来源端读取只看指定方向，并去掉受保护条目', async t => 
     + '  testing/zeta: {kind: api-key, key: pretend-zeta}\n  dsh-settings-sync/internal: {kind: api-key, key: pretend-own}\n'
   const saved = toCredentials('version: 1\nrefs: {REMOTE_KEY: pretend-remote}\n')
   const { args, directory } = await fixture(t, local, saved)
-  const push = await readCredentialSource({ direction: 'push', filename: args.filename, saved, protectedRefs })
-  assert.deepEqual(credentialNames(eligibleEntries(push.entries, new Set(push.protectedRefs))),
-    ['record:testing/zeta', 'ref:A_LOCAL', 'ref:Z_LOCAL'])
-  const pull = await readCredentialSource({ direction: 'pull', filename: args.filename, saved, protectedRefs })
-  assert.deepEqual(credentialNames(eligibleEntries(pull.entries, new Set(pull.protectedRefs))), ['ref:REMOTE_KEY'])
+  // 来源端只按方向取，不再另有名单：本机有的全都算候选。
+  const push = await readCredentialSource({ direction: 'push', filename: args.filename, saved })
+  assert.deepEqual(credentialNames(push.entries),
+    ['record:dsh-settings-sync/internal', 'record:testing/zeta', 'ref:A_LOCAL', 'ref:DAV_PASSWORD', 'ref:Z_LOCAL'])
+  const pull = await readCredentialSource({ direction: 'pull', filename: args.filename, saved })
+  assert.deepEqual(credentialNames(pull.entries), ['ref:REMOTE_KEY'])
   const malformed = join(directory, 'malformed.yaml')
   await writeFile(malformed, 'pretend-invalid-yaml: [', { mode: 0o600 })
-  await assert.rejects(readCredentialSource({ direction: 'push', filename: malformed, saved, protectedRefs }), /无法解析本机凭据文件/)
-  const absent = await readCredentialSource({ direction: 'push', filename: join(directory, 'absent.yaml'), saved, protectedRefs })
-  assert.deepEqual(credentialNames(eligibleEntries(absent.entries, new Set(absent.protectedRefs))), [])
+  await assert.rejects(readCredentialSource({ direction: 'push', filename: malformed, saved }), /无法解析本机凭据文件/)
+  const absent = await readCredentialSource({ direction: 'push', filename: join(directory, 'absent.yaml'), saved })
+  assert.deepEqual(credentialNames(absent.entries), [])
 })
 
 test('selection 必须有界，取不到的名字直接拒绝，不透露名字', async t => {

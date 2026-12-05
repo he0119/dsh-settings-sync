@@ -17,14 +17,14 @@ export function credentialInScope(state: LocalOnlyState, name: string) {
   return !state.isLocalOnly(`${CREDENTIAL_ENTRY}:${stripCredentialTag(name)}`)
 }
 
-/** 凭据文档里的条目 → 要同步的名字列表：去掉受保护的和范围外的，排好序。 */
+/** 凭据文档里的条目 → 在同步范围里的名字，排好序。搬不搬只看范围，不另设名单。 */
 export function scopeCredentialNames(entries: { refs: ReadonlyMap<string, unknown>; records: ReadonlyMap<string, unknown> },
-  protectedRefs: ReadonlySet<string>, state: LocalOnlyState) {
+  state: LocalOnlyState) {
   const names = [
     ...[...entries.refs.keys()].map(name => `ref:${name}`),
     ...[...entries.records.keys()].map(name => `record:${name}`),
   ]
   return names
-    .filter(name => !protectedRefs.has(stripCredentialTag(name)) && credentialInScope(state, name))
+    .filter(name => credentialInScope(state, name))
     .sort()
 }

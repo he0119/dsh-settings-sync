@@ -34,11 +34,9 @@ test('名字里带冒号的记录条目也能对上规则', () => {
   assert.equal(credentialInScope(state, 'ref:A_KEY'), true)
 })
 
-test('保护名单和同步范围一起过滤，结果排好序', () => {
+test('只按同步范围筛，结果排好序；名单之外不另设保护', () => {
   const state = localOnlyState([`${CREDENTIAL_ENTRY}:B_KEY`])
-  const names = scopeCredentialNames(entries, new Set(['DAV_PASSWORD']), state)
-  assert.deepEqual(names, ['record:dsh-settings-sync/internal', 'record:testing/api', 'ref:A_KEY'])
-  assert.deepEqual(scopeCredentialNames(entries, new Set(['A_KEY', 'B_KEY', 'DAV_PASSWORD']), state),
-    ['record:dsh-settings-sync/internal', 'record:testing/api'])
-  assert.deepEqual(scopeCredentialNames({ refs: new Map(), records: new Map() }, new Set(), state), [])
+  assert.deepEqual(scopeCredentialNames(entries, state),
+    ['record:dsh-settings-sync/internal', 'record:testing/api', 'ref:A_KEY', 'ref:DAV_PASSWORD'])
+  assert.deepEqual(scopeCredentialNames({ refs: new Map(), records: new Map() }, state), [])
 })

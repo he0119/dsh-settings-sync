@@ -95,15 +95,17 @@ or Preview download lists the configuration entries and the credentials that wou
 report only how many are added or overwritten), and one confirmation writes both. If either side
 changed before you confirm, preview again.
 
-Credentials and configuration share one encrypted snapshot, so the remote holds a single file. The
-local WebDAV password, the encryption key and the plugin's own records never sync.
+Credentials and configuration share one encrypted snapshot, so the remote holds a single file.
+Whether a credential syncs depends entirely on Sync scope: everything is in by default, unchecking one
+keeps it on this device, and the plugin keeps no exclusion list of its own, so the WebDAV password and
+encryption key used for syncing are listed too; uncheck them if you do not want them moved.
 Automatic sync covers configuration only; when credentials in scope have changed, its result mentions
 how many, and you sync them by hand.
 
 - The host identifies entries as `ref:NAME` (credential reference) or `record:scope/id`
   (credential record).
-- A download merges per entry and keeps entries that exist only on the target. The local WebDAV
-  password and sync encryption key cannot be selected.
+- A download merges per entry and keeps entries that exist only on the target. Only the names checked
+  in Sync scope move.
 - WebDAV must support conditional `PUT` requests; updating an existing file also needs a strong
   ETag (used to mark the file version). When the server redirects, use the final file URL instead.
 

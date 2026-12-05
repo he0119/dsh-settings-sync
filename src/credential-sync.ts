@@ -10,7 +10,6 @@ import { SyncError } from './error.ts'
 import { MAX_SNAPSHOT_BYTES } from './snapshot.ts'
 import type { SnapshotCredentials } from './snapshot.ts'
 
-const OWN_RECORD_PREFIX = 'dsh-settings-sync/'
 const LOCAL_PARSE_ERROR = '无法解析本机凭据文件。请检查文件格式和版本。'
 const CONFIRMATION_ERROR = '本机凭据文件、远端快照或同步范围已变化。请重新预览。'
 const SYNC_ERROR = '凭据同步未完成。请检查文件权限后重新预览。'
@@ -134,13 +133,6 @@ export function credentialNames(entries: CredentialEntries): string[] {
   return [...[...entries.refs.keys()].map(name => `ref:${name}`), ...[...entries.records.keys()].map(name => `record:${name}`)].sort()
 }
 
-/** 去掉保护名单里的条目：当前同步用的密码、密钥和插件自己写的记录。 */
-export function eligibleEntries(entries: CredentialEntries, protectedRefs: ReadonlySet<string>): CredentialEntries {
-  return {
-    refs: new Map([...entries.refs].filter(([name]) => !protectedRefs.has(name))),
-    records: new Map([...entries.records].filter(([name]) => !name.startsWith(OWN_RECORD_PREFIX))),
-  }
-}
 
 function normalizeSelection(selection: readonly string[]) {
   if (!Array.isArray(selection) || selection.length === 0 || selection.length > MAX_CREDENTIAL_SELECTION) {
@@ -210,15 +202,14 @@ function checkSignal(signal: AbortSignal | undefined) {
   if (signal?.aborted) throw new SyncError('凭据同步已取消。请重新预览。')
 }
 
-/** 读出某个方向的来源端凭据，并给出要保护起来的名字。 */
+/** 读出某个方向的来源端凭据：上传看本机文件，下载看远端快照里的那一份。 */
 export async function readCredentialSource(options: { direction: 'push' | 'pull'; filename: string;
-  saved: SnapshotCredentials; protectedRefs: readonly string[]; signal?: AbortSignal }) {
+  saved: SnapshotCredentials; signal?: AbortSignal }) {
   const { direction, filename, saved, signal } = options
   checkSignal(signal)
-  const protectedRefs = new Set(options.protectedRefs)
   try {
-    const source = direction === 'push' ? parseLocal(await readLocal(resolve(filename))).entries : toEntries(saved)
-    return { protectedRefs, entries: source }
+    const entries = direction === 'push' ? parseLocal(await readLocal(resolve(filename))).entries : toEntries(saved)
+    return { entries }
   } catch (error) {
     if (error instanceof SyncError) throw error
     checkSignal(signal)
