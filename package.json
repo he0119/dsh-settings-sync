@@ -1,6 +1,6 @@
 {
   "name": "@he0119/dsh-settings-sync",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "通过 WebDAV 在设备之间同步选定的 DeepSeek Harness 设置和凭据。",
   "type": "module",
   "packageManager": "pnpm@12.23.0",
