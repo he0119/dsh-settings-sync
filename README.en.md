@@ -1,9 +1,10 @@
 # Sync configuration
 
-Sync a profile's plugin configuration between two devices over WebDAV. The unit is each entry's
-`config` block in the profile patch file (`cordis.patch.yml`): everything syncs by default, and you
-can keep entries or keys on one device by marking them "this device only". The remote file is
-encrypted with AES-256-GCM, and the web UI previews changes before you confirm.
+Sync a profile's plugin configuration and this device's credentials between devices over WebDAV. For
+configuration the unit is each entry's `config` block in the profile patch file (`cordis.patch.yml`);
+credentials are listed by name. Both sync by default, and you can keep an entry, a key or a credential
+on one device by marking it "this device only" after picking it in Sync scope. The remote holds one
+snapshot encrypted with AES-256-GCM, and the web UI previews changes before you confirm.
 
 ## Install
 
@@ -17,7 +18,8 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 
 ## Configure
 
-Create a directory for the snapshots on the WebDAV server. Generate a key once in a terminal with
+Have a WebDAV account ready and pick the directory that should hold the sync file. Missing folders
+are created on the first upload. Generate a key once in a terminal with
 `openssl rand -hex 32` and enter the same "sync encryption key" in the plugin detail page on both
 devices. You can also provide it through the local credential store or the
 `DSH_SETTINGS_SYNC_KEY` environment variable at startup.
@@ -36,7 +38,7 @@ The device-only list can also live in the configuration patch:
 - id: settings-sync
   config:
     sync:
-      url: https://dav.example.com/dsh/settings.bin
+      url: https://dav.example.com/dsh/
       username: alice
       localOnly:
         - session-manager:sync.machineId
@@ -57,7 +59,8 @@ encryption key.
   same key, confirm manually. After DSH restarts, the comparison baseline is rebuilt from the keys
   that are the same on both sides, and keys that still differ need manual confirmation.
 - With the plugin enabled, open **Plugins → Sync settings** in the web UI and find "Sync settings".
-  Click "Preview upload" or "Preview download", review the entries and keys that would change, then
+  Click "Preview upload" or "Preview download", review the entries, keys and credentials that would
+  change, then
   click "Confirm upload" or "Confirm download". "Cancel" discards the preview.
 ## What gets synced
 
@@ -87,7 +90,7 @@ and leave the rest of the remote snapshot alone. Marking an entry this-device-on
 remove or rewrite that snapshot first if you need the copy gone. The encrypted snapshot can be up
 to 256 KiB.
 
-### Credentials sync
+### Credentials
 
 Credentials ride along with a manual configuration sync; you pick them in Sync scope, where they are
 listed by name under a Credentials group, and unchecking one keeps it on this device. Preview upload
@@ -108,13 +111,6 @@ how many, and you sync them by hand.
   in Sync scope move.
 - WebDAV must support conditional `PUT` requests; updating an existing file also needs a strong
   ETag (used to mark the file version). When the server redirects, use the final file URL instead.
-
-## Upgrading
-
-The snapshot now carries "entry → config subtree" instead of "settings field → value", and the file
-header moved to `DSH-settings-sync/2`. Old snapshots are rejected with a clear error; upgrade both
-devices and upload again. `sync.fields` and `sync.groupRules` are no longer read; the scope comes
-from `sync.localOnly` after a restart.
 
 ## Development
 
