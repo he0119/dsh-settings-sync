@@ -5,7 +5,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
 import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentials-local'
 import Schema from '@deepseek-ai/schemastery'
-import { SyncError } from './error.ts'
+import { MissingEntryError, SyncError } from './error.ts'
 import { createCredentialSync, credentialNames, readCredentialSource } from './credential-sync.ts'
 import { localOnlyState, nodeId, staleRules } from './local-only.ts'
 import { flattenConfig, previewValue, splitKey, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
@@ -53,7 +53,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       },
       async write(id, next) {
         const row = ctx.configEditor.entries().find(candidate => candidate.options.id === id)
-        if (row === undefined) throw new SyncError(`本机没有条目「${id}」，这条配置已跳过。`)
+        if (row === undefined) throw new MissingEntryError(`本机没有条目「${id}」，这条配置已跳过。`)
         await ctx.configEditor.editRow(row, () => next as Record<string, unknown>)
       },
     }

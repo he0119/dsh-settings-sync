@@ -82,7 +82,8 @@ These never sync:
 - configuration that contains `!!js` expressions (they may reference local paths or environment);
 - fields the DSH settings interface marks as secret.
 
-Entries whose plugin is missing on the target device are skipped during a download and reported.
+Entries whose plugin is missing on the target device are skipped during a download and reported;
+the other entries are still written.
 Downloads merge per entry: keys in the snapshot but not on this device are added, and keys on this
 device but not in the snapshot keep their value. Uploads replace only the entries this device has
 and leave the rest of the remote snapshot alone. Marking an entry this-device-only does not delete the copy already in the remote snapshot;
