@@ -68,10 +68,6 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 - 下载按条目合并，保留目标机独有的条目；只搬同步范围里打勾的名字。
 - WebDAV 需要支持带条件的 `PUT` 请求，更新现有文件还需要强 ETag（用于标记文件版本）。服务器返回重定向时，请改用最终文件地址。
 
-## 与旧版本
-
-快照内容从「设置字段 → 值」改成「条目 → config 子树」，文件头升到 `DSH-settings-sync/2`。旧快照会被明确拒绝，两台设备都升级后请重新上传一次。快照位置也改了：以前填的那个文件夹下直接放 `dsh-settings.bin`，现在放在插件自建的 `dsh-settings-sync/dsh-settings.bin` 里；填的地址现在只当上级目录，写到 `settings.bin` 结尾的也要改成目录。远端旧位置的 `dsh-settings.bin` 不再读取，可以删掉。配置里的 `sync.fields` 和 `sync.groupRules` 不再使用，重启后按新的 `sync.localOnly` 处理。
-
 ## 开发
 
 使用 Node.js 24.22.3 和 pnpm 12.23.0。在仓库目录运行 `pnpm install` 安装依赖，运行 `pnpm check` 检查类型、构建、测试和安装包。源码入口、单项命令与本地验证步骤见 [开发说明](docs/development.md)。

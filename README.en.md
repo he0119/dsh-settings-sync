@@ -112,17 +112,6 @@ how many, and you sync them by hand.
 - WebDAV must support conditional `PUT` requests; updating an existing file also needs a strong
   ETag (used to mark the file version). When the server redirects, use the final file URL instead.
 
-## Upgrading
-
-The snapshot now carries "entry → config subtree" instead of "settings field → value", and the file
-header moved to `DSH-settings-sync/2`. Old snapshots are rejected with a clear error; upgrade both
-devices and upload again. The file also moved: it used to sit directly in the folder you entered and
-now lives in a `dsh-settings-sync` folder the plugin creates, at `dsh-settings-sync/dsh-settings.bin`.
-The address you enter is now only the parent directory, so an old value that ends in `settings.bin` has
-to become a directory. The old `dsh-settings.bin` in the previous location is no longer read and can
-be deleted. `sync.fields` and `sync.groupRules` are no longer read; the scope comes from
-`sync.localOnly` after a restart.
-
 ## Development
 
 Use Node.js 24.22.3 and pnpm 12.23.0. Run `pnpm install` in the repository to install dependencies,
