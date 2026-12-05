@@ -31,7 +31,7 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
         - tailnet-admin
 ```
 
-`sync.passwordRef` 可指定 WebDAV 密码的凭据引用名，默认是 `DSH_SETTINGS_SYNC_PASSWORD`。已有 `sync.passwordEnv` 配置仍可读取。`sync.keyEnv` 可指定加密密钥的凭据名。两台设备需要填写同一个目录地址和使用同一份加密密钥。
+`sync.passwordRef` 可指定 WebDAV 密码的凭据引用名，默认是 `DSH_SETTINGS_SYNC_PASSWORD`。`sync.keyEnv` 可指定加密密钥的凭据名。两台设备需要填写同一个目录地址和使用同一份加密密钥。
 
 ## 使用
 

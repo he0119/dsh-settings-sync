@@ -124,7 +124,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const [credentialGeneration, setCredentialGeneration] = useState(0)
   const address = snapshot?.status === 'ready' ? snapshot.value?.sync ?? {} : null
   const credentials = useSyncExternalStore(subscribeCredentials, getCredentials)
-  const ref = address?.passwordRef?.trim() || address?.passwordEnv?.trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
+  const ref = address?.passwordRef?.trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
   const keyRef = address?.keyEnv ?? 'DSH_SETTINGS_SYNC_KEY'
   const url = draft?.url ?? address?.url ?? ''
   const username = draft?.username ?? address?.username ?? ''

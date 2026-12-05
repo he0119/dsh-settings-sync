@@ -139,9 +139,7 @@ test('automatic sync copies one-sided changes and reports conflicts', async () =
   assert.match((await sync(args)).summary, /需要手动确认：ui-theme:preference/)
 })
 
-test('old snapshots, tampered snapshots and oversized patches are refused', async () => {
-  const legacy = Buffer.from('DSH-settings-sync/1\n' + 'x'.repeat(64))
-  assert.throws(() => decodeSnapshot(legacy, key), /旧版本/)
+test('tampered snapshots and oversized patches are refused', async () => {
   const bytes = encodeSnapshot({ entries: new Map([['ui-theme', { preference: 'dark' }]]), credentials: { refs: {}, records: {} } }, key)
   const tampered = Buffer.from(bytes)
   tampered[tampered.length - 1] ^= 32

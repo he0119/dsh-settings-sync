@@ -2,8 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-config-editor'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { createHash } from 'node:crypto'
-import { credentialKey, credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
+import { credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
 import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentials-local'
 import Schema from '@deepseek-ai/schemastery'
 import { SyncError } from './error.ts'
@@ -29,7 +28,6 @@ export const Config = Schema.object({
     auto: Schema.boolean().default(false).description('Automatically sync changes while DSH is running').volatile(),
     username: Schema.string().default('').description('WebDAV username, if required').volatile(),
     passwordRef: Schema.string().default('').description('WebDAV password credential reference').volatile(),
-    passwordEnv: Schema.string().default('').description('Legacy WebDAV password credential reference').volatile(),
     keyEnv: Schema.string().default('DSH_SETTINGS_SYNC_KEY').volatile(),
     localOnly: Schema.array(Schema.string()).default([])
       .description('Entries or key paths that stay on this machine, in entryId or entryId:key.path form').volatile(),
@@ -127,16 +125,14 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   /** 统一同步里凭据那一行的摘要，和单独同步凭据时保持同一句话。 */
   const countsText = ({ added, replaced }: { added: number; replaced: number }) =>
     `凭据：新增 ${added} 项，覆盖同名凭据 ${replaced} 项。`
-  const passwordRecord = (url: string, username: string) => credentialKey('dsh-settings-sync',
-    `webdav-${createHash('sha256').update(JSON.stringify([url, username])).digest('hex')}`)
   function runSync(input: ManualSyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<ManualSyncResult>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly: true): Promise<{ entries: string[] }>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<{ summary: string }>
   async function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false)
     : Promise<ManualSyncResult | { summary: string } | { entries: string[] }> {
     const { direction, confirmation } = input
-    const { url: configuredUrl, username: configuredUsername, passwordRef, passwordEnv, keyEnv, localOnly } = config.sync
-    const ref = passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
+    const { url: configuredUrl, username: configuredUsername, passwordRef, keyEnv, localOnly } = config.sync
+    const ref = passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
     const url = snapshotUrl(configuredUrl.get())
     // 用户填的是上级目录；快照放在插件自己那一层，第一次写入前建出来。
     const directory = syncDirectoryUrl(configuredUrl.get())
@@ -149,7 +145,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       }
       if (direction === 'auto' && (!config.sync.auto.get() || configuredUrl.get() !== destination ||
           configuredUsername.get() !== username ||
-          (passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD') !== ref)) {
+          (passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD') !== ref)) {
         throw new SyncError('同步设置已更改，本轮自动同步已停止。')
       }
     }
@@ -159,17 +155,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       try {
         let password: string | undefined
         if (username) {
-          const provider = ctx.get('credentials')
-          const name = credentialRef(ref)
-          const configured = await provider?.resolve(name)
-          if (configured?.source === 'file' || passwordRef.get().trim()) {
-            password = configured?.value ?? await resolveCredentialRef(ctx, name)
-          } else {
-            const record = await provider?.readRecord(passwordRecord(url.href, username))
-            const payload = record?.kind === 'grant' ? record.payload : undefined
-            const legacy = payload && typeof payload === 'object' && 'password' in payload ? payload.password : undefined
-            password = typeof legacy === 'string' ? legacy : configured?.value ?? await resolveCredentialRef(ctx, name)
-          }
+          password = await resolveCredentialRef(ctx, credentialRef(ref))
         }
         const secret = await resolveCredentialRef(ctx, credentialRef(keyEnv.get()))
         return { password, secret }
