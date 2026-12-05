@@ -1,10 +1,11 @@
 import { createElement as h, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, InputHTMLAttributes, MouseEvent } from 'react'
-import { Button, Input, Pill, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { CREDENTIAL_ENTRY } from '../sync-scope.ts'
 import { idSegments } from '../local-only.ts'
 import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './host.ts'
-import type { Translate } from './locales.ts'
+import { scopeSourceLabel } from './locales.ts'
+import type { RemoteStatus, ScopeSource, Translate } from './locales.ts'
 import { SelectionTree } from './SelectionTree.ts'
 import type { TreeEntry } from './SelectionTree.ts'
 import { prefix, styles } from './styles.ts'
@@ -22,6 +23,16 @@ type Feedback = SyncTarget & { error: boolean; text: string; retry?: 'list' | 'p
 type AddressStatus = { error: boolean; message?: string }
 type DraftFields = { url: string; username: string; auto: boolean; localOnly: string[] }
 type Draft = DraftFields & { revision: number | undefined }
+interface ScopeList {
+  entries: string[]
+  values: Record<string, string>
+  stale: string[]
+  sources: Record<string, ScopeSource>
+  missingEntries: string[]
+  remoteStatus: RemoteStatus
+  remoteError?: string
+  localCredentialsAvailable: boolean
+}
 
 interface SettingRowProps {
   id: string
@@ -84,11 +95,46 @@ function credentialPreviewSummary(counts: unknown, direction: Direction, t: Tran
   return counts.replaced > 0 ? `${summary}\n${t('credentialOverwriteHint')}` : summary
 }
 
+function isScopeCredential(id: string) {
+  return id.startsWith(`${CREDENTIAL_ENTRY}:`)
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string')
+}
+
+/** 位置、缺失条目和当前值来自同一份清单，不能把两次读取的结果拼在一起。 */
+function parseScopeList(result: unknown): ScopeList | undefined {
+  if (!isObject(result) || !isStringArray(result.entries) || !isObject(result.values) ||
+      !isStringArray(result.stale) || !isObject(result.sources) || !isStringArray(result.missingEntries) ||
+      typeof result.localCredentialsAvailable !== 'boolean' ||
+      (result.remoteStatus !== 'ready' && result.remoteStatus !== 'not-configured' && result.remoteStatus !== 'unavailable')) return undefined
+  const entries = [...new Set(result.entries)]
+  const sources: Record<string, ScopeSource> = Object.create(null)
+  const values: Record<string, string> = Object.create(null)
+  for (const id of entries) {
+    const source = result.sources[id]
+    if (source !== 'local' && source !== 'remote' && source !== 'both') return undefined
+    sources[id] = source
+    // 只保留本机配置值。凭据行即使响应里意外带了值也不显示。
+    const value = result.values[id]
+    if (!isScopeCredential(id) && source !== 'remote' && typeof value === 'string') values[id] = value
+  }
+  return { entries, values, stale: [...new Set(result.stale)], sources, missingEntries: [...new Set(result.missingEntries)],
+    remoteStatus: result.remoteStatus, remoteError: typeof result.remoteError === 'string' ? result.remoteError : undefined,
+    localCredentialsAvailable: result.localCredentialsAvailable }
+}
+
 /** 同步范围里的节点：配置行按条目和键分段，凭据行挂在「凭据」分组下。 */
-function scopeNodes(entries: readonly string[], t: Translate): TreeEntry[] {
-  return entries.map(id => {
-    if (!id.startsWith(`${CREDENTIAL_ENTRY}:`)) return { id, path: idSegments(id) }
-    return { id, path: [t('credentialScopeGroup'), id.slice(CREDENTIAL_ENTRY.length + 1)] }
+function scopeNodes(list: ScopeList | undefined, t: Translate): TreeEntry[] {
+  if (!list) return []
+  const missing = new Set(list.missingEntries)
+  return list.entries.map(id => {
+    const credential = isScopeCredential(id)
+    const path = credential ? [t('credentialScopeGroup'), id.slice(CREDENTIAL_ENTRY.length + 1)] : idSegments(id)
+    const notes = [scopeSourceLabel(list.sources[id], list.remoteStatus, list.localCredentialsAvailable, credential, t)]
+    if (!credential && missing.has(id)) notes.push(t('scopeDownloadBlocked'))
+    return { id, path, notes }
   })
 }
 
@@ -114,13 +160,9 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [snapshot, setSnapshot] = useState(() => configForm?.getSnapshot())
   const [draft, setDraft] = useState<Draft | null>(null)
-  const [entries, setEntries] = useState<string[] | undefined>(undefined)
-  const [values, setValues] = useState<Record<string, string>>({})
-  const [staleRules, setStaleRules] = useState<string[]>([])
+  const [scopeList, setScopeList] = useState<ScopeList | undefined>(undefined)
   // 列范围失败时显示宿主说清的原因；拿不到原因才用这句兜底。
   const [entriesError, setEntriesError] = useState<string | null>(null)
-  // 范围列表为什么没列全；只给排查用，不挡住配置同步。
-  const [scopeNote, setScopeNote] = useState<'scopeListInvalid' | 'scopeListPartial' | null>(null)
   const [entriesAttempt, setEntriesAttempt] = useState(0)
   const [password, setPassword] = useState('')
   const [syncKey, setSyncKey] = useState('')
@@ -140,7 +182,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const localOnly = draft?.localOnly ?? savedLocalOnly
   const rulesChanged = !sameChoices(localOnly, savedLocalOnly)
   const dirty = accountChanged || auto !== (address?.auto ?? false) || rulesChanged || password !== '' || syncKey !== ''
-  const nodes = useMemo(() => scopeNodes(entries ?? [], t), [entries, t])
+  const nodes = useMemo(() => scopeNodes(scopeList, t), [scopeList, t])
   const [autoStatus, setAutoStatus] = useState('')
   const addressBusy = saving || snapshot?.status === 'loading'
   const active = useRef<{ controller: AbortController; scope: Scope; applying: boolean } | null>(null)
@@ -163,10 +205,12 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     return configForm.subscribe(() => setSnapshot(configForm.getSnapshot()))
   }, [configForm])
   useEffect(() => {
+    // 保存凭据时可能先改地址、再写密码和密钥，等保存结束后再读取。
+    if (saving) return undefined
     let disposed = false
     const controller = new AbortController()
+    setScopeList(undefined)
     setEntriesError(null)
-    setScopeNote(null)
     void (async () => {
       try {
         const response = await fetch(endpoint, {
@@ -176,27 +220,22 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         })
         const result: unknown = await response.json()
         if (!response.ok) {
-          if (!disposed) { setEntries(undefined); setEntriesError(failureText(result, t('syncScopeFailed'))) }
+          if (!disposed) setEntriesError(failureText(result, t('syncScopeFailed')))
           return
         }
-        if (!isObject(result) || !Array.isArray(result.entries) ||
-          !result.entries.every(entry => typeof entry === 'string')) throw new Error('Invalid scope list')
-        const listed = isObject(result.values)
-          ? Object.fromEntries(Object.entries(result.values).filter(([, value]) => typeof value === 'string')) as Record<string, string>
-          : {}
-        const stale = Array.isArray(result.stale) ? result.stale.filter((rule): rule is string => typeof rule === 'string') : []
-        if (!disposed) { setEntries([...new Set(result.entries as string[])]); setValues(listed); setStaleRules(stale) }
+        const list = parseScopeList(result)
+        if (!disposed) {
+          if (list) setScopeList(list)
+          else setEntriesError(t('scopeListInvalid'))
+        }
       } catch (error) {
-        // 宿主因为读不到凭据文件会把凭据行丢掉，这不代表配置也读不出来；这里只记下原因，不整片报错。
         if (!disposed && !controller.signal.aborted) {
-          setEntries(undefined)
-          setEntriesError(t('syncScopeFailed'))
-          setScopeNote(error instanceof SyntaxError ? 'scopeListInvalid' : 'scopeListPartial')
+          setEntriesError(t(error instanceof SyntaxError ? 'scopeListInvalid' : 'syncScopeFailed'))
         }
       }
     })()
     return () => { disposed = true; controller.abort() }
-  }, [entriesAttempt, snapshot?.revision])
+  }, [entriesAttempt, snapshot?.revision, saving, credentials, credentialGeneration])
   useEffect(() => {
     if (active.current?.scope === 'credentials' && !active.current.applying) active.current.controller.abort()
     setPicker(null)
@@ -357,7 +396,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       setPreview(null)
       setFeedback({ ...target, error: result.applied.length < result.changed.length, text: summary })
       // 写完一轮要重新列范围，本机配置和凭据都可能变了。
-      if (mounted.current) { setEntries(undefined); setValues({}); setStaleRules([]) }
+      setScopeList(undefined)
+      setEntriesError(null)
       setEntriesAttempt(value => value + 1)
     } catch {
       if (controller.signal.aborted || !mounted.current) return
@@ -477,19 +517,33 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           }),
         ),
         h('section', { className: `${prefix}__preview`, 'aria-labelledby': `${prefix}-scope` },
-          h('h4', { id: `${prefix}-scope` }, t('syncScope')),
-          h('p', { className: `${prefix}__hint` }, t('syncScopeHint')),
-          entries === undefined && !entriesError && h('p', { role: 'status' }, t('syncScopeLoading')),
-          entriesError && h('div', { className: `${prefix}__actions` },
-            h('p', { role: 'alert' }, entriesError),
-            h(Button, { type: 'button', size: 'sm', variant: 'outline',
-              onClick: () => { setEntries(undefined); setEntriesAttempt(value => value + 1) },
-            }, t('retry')),
+          h('div', { className: `${prefix}__scope-heading` },
+            h('h4', { id: `${prefix}-scope` }, t('syncScope')),
+            h(Button, { ...actionButton, disabled: Boolean(addressBusy || pending) || (!scopeList && !entriesError),
+              onClick: () => { setScopeList(undefined); setEntriesError(null); setEntriesAttempt(value => value + 1) },
+            }, t(entriesError || scopeList?.remoteStatus === 'unavailable' ? 'retry' : 'scopeRefresh')),
           ),
-          entries !== undefined && !entries.length && h('p', { role: 'status' }, t('syncScopeEmpty')),
-          !entriesError && scopeNote && h('p', { className: `${prefix}__hint`, role: 'status' }, t(scopeNote)),
+          h('p', { className: `${prefix}__hint` }, t('syncScopeHint')),
+          (accountChanged || password !== '' || syncKey !== '') && h('p', { className: `${prefix}__hint` }, t('scopeUsesSavedConnection')),
+          !scopeList && !entriesError && h('div', { role: 'status' },
+            h('p', null, t('syncScopeLoading')), h('progress', { 'aria-label': t('syncScopeLoading') }),
+          ),
+          entriesError && h('p', { role: 'alert', className: `${prefix}__error ${prefix}__summary` }, entriesError),
+          scopeList?.remoteStatus === 'not-configured' && h('p', { className: `${prefix}__hint`, role: 'status' }, t('scopeRemoteUnconfigured')),
+          scopeList?.remoteStatus === 'unavailable' && h('p', { className: `${prefix}__hint ${prefix}__summary`, role: 'status' },
+            t('scopeRemoteUnavailable'), scopeList.remoteError ? `\n${scopeList.remoteError}` : null),
+          scopeList?.remoteStatus === 'ready' && !scopeList.entries.some(id => scopeList.sources[id] !== 'local') &&
+            h('p', { className: `${prefix}__hint`, role: 'status' }, t('scopeRemoteEmpty')),
+          scopeList && !scopeList.localCredentialsAvailable && h('p', { className: `${prefix}__hint`, role: 'status' }, t('scopeListPartial')),
+          Boolean(scopeList?.missingEntries.length) && h('p', { className: `${prefix}__hint`, role: 'status' },
+            t('scopeMissingCount').replace('{count}', String(scopeList?.missingEntries.length))),
+          scopeList && !scopeList.entries.length && h('p', { role: 'status' },
+            t(!scopeList.localCredentialsAvailable ? 'scopeListReadEmpty' : scopeList.remoteStatus === 'ready' ? 'syncScopeEmpty' : 'syncScopeLocalEmpty')),
           // 凭据行不显示具体值，只用同一套「勾选＝参与同步」的规则；勾掉写成本机规则，保存后生效。
-          h(SelectionTree, { kind: 'localOnly', t, entries: nodes, values, stale: staleRules, rules: localOnly, disabled: fieldDisabled,
+          h(SelectionTree, { kind: 'localOnly', t, entries: nodes, values: scopeList?.values,
+            stale: scopeList?.stale.filter(rule => localOnly.includes(rule)),
+            incomplete: scopeList?.remoteStatus !== 'ready' || !scopeList.localCredentialsAvailable,
+            rules: localOnly, disabled: fieldDisabled,
             labelledBy: `${prefix}-scope`, onChange: next => edit('localOnly', next),
           }),
         ),

@@ -48,6 +48,8 @@ export interface SyncOptions {
   localOnly?: readonly string[]
   /** 去掉仅本机条目、秘密字段与 !!js 表达式。 */
   filter?: Filter
+  /** 上传合并底稿只去掉强制不同步的字段，保留其他设备已经上传的仅本机键。 */
+  retainRemote?: Filter
   signal?: AbortSignal
   channel?: SyncChannel
   checkActive?: () => void
@@ -120,7 +122,9 @@ function changeId({ id, path }: EntryChange) {
 function planPush(local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>) {
   const changes: EntryChange[] = []
   for (const [id, config] of [...local].sort(([left], [right]) => left < right ? -1 : 1)) {
-    for (const change of diffConfig(remote.get(id) ?? {}, config)) changes.push({ id, ...change })
+    for (const change of diffConfig(remote.get(id) ?? {}, config)) {
+      if (change.after !== undefined) changes.push({ id, ...change })
+    }
   }
   return changes
 }
@@ -128,7 +132,9 @@ function planPush(local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<s
 function planPull(local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>) {
   const changes: EntryChange[] = []
   for (const [id, config] of [...remote].sort(([left], [right]) => left < right ? -1 : 1)) {
-    for (const change of diffConfig(local.get(id) ?? {}, config)) changes.push({ id, ...change })
+    for (const change of diffConfig(local.get(id) ?? {}, config)) {
+      if (change.after !== undefined) changes.push({ id, ...change })
+    }
   }
   return changes
 }
@@ -197,6 +203,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
 
   async function autoSync(rawLocal: ReadonlyMap<string, PatchConfig>,
     local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>,
+    retained: ReadonlyMap<string, PatchConfig>,
     transport: SnapshotTransport, snapshot: RemoteSnapshot | null, key: SnapshotKey,
     signal?: AbortSignal, checkActive?: () => void, credentials: SnapshotCredentials = emptyCredentials()): Promise<AutoSyncResult> {
     const push: EntryChange[] = []
@@ -235,9 +242,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
     if (push.length) {
       signal?.throwIfAborted()
       checkActive?.()
-      const merged = new Map(remote)
+      const merged = new Map(retained)
       for (const [id, config] of overlayFor(push)) {
-        merged.set(id, mergeConfig(remote.get(id) ?? {}, config) as PatchConfig)
+        merged.set(id, mergeConfig(retained.get(id) ?? {}, config) as PatchConfig)
       }
       // 自动同步只搬配置，快照里的凭据原样带过去。
       await transport.write(encodeSnapshot({ entries: merged, credentials }, key), snapshot)
@@ -250,7 +257,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
   function sync(options: SyncOptions & ManualSyncInput): Promise<ManualSyncResult>
   function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult>
   async function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult> {
-    const { direction, confirmation, url, username, transport, key, localOnly = [], filter = identity,
+    const { direction, confirmation, url, username, transport, key, localOnly = [], filter = identity, retainRemote = filter,
       signal, channel = 'web', checkActive, credentials, pendingCredentials } = options
     if (!['push', 'pull', 'auto'].includes(direction)) throw new SyncError('请选择上传或下载。')
     if (busy.current) throw new SyncError('上一轮同步还在运行。请等它结束后重新预览。')
@@ -263,6 +270,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       signal?.throwIfAborted()
       const decoded = remote ? decodeSnapshot(remote.bytes, key) : undefined
       const filtered = decoded ? filterAll(decoded.entries, filter) : new Map<string, PatchConfig>()
+      const retained = decoded ? filterAll(decoded.entries, retainRemote) : new Map<string, PatchConfig>()
       const savedCredentials = decoded?.credentials ?? emptyCredentials()
       const saved = filtered
       const scope = createHmac('sha256', confirmationSecret)
@@ -273,7 +281,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       }
       if (direction === 'auto') {
         if (!remote) return { summary: '远端还没有配置快照。请先在一台设备上传。', changed: [], applied: [] }
-        const result = await autoSync(rawLocal, local, saved, transport, remote, key, signal, checkActive, savedCredentials)
+        const result = await autoSync(rawLocal, local, saved, retained, transport, remote, key, signal, checkActive, savedCredentials)
         const pending = pendingCredentials === undefined ? [] : await pendingCredentials()
         const note = pending.length
           ? `另有 ${pending.length} 项凭据有变化，凭据只随手动同步搬运，请在同步范围里处理。`
@@ -318,8 +326,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       const appliedPlan = credentials === undefined ? null : await credentials({ direction, signal, dryRun: false })
       if (direction === 'push') {
         requireFileVersion(remote)
-        const merged = new Map(saved)
-        for (const [id, config] of local) merged.set(id, mergeConfig(saved.get(id) ?? {}, config) as PatchConfig)
+        const merged = new Map(retained)
+        for (const [id, config] of local) merged.set(id, mergeConfig(retained.get(id) ?? {}, config) as PatchConfig)
         // 上传时只要配置或凭据有一边要动，就重写整份快照。
         if (changes.length || credentialWorkOf(appliedPlan)) {
           signal?.throwIfAborted()

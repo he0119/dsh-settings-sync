@@ -2,13 +2,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { ManualSyncInput, ManualSyncResult } from './sync.ts'
 import { SyncError } from './error.ts'
 import { MAX_CREDENTIAL_SELECTION } from './credential-sync.ts'
+import type { ScopeListResult } from './scope-list.ts'
 
 const PATH = '/api/dsh-settings-sync/run'
 const MAX_BODY_BYTES = 1024
 const MAX_CREDENTIAL_BODY_BYTES = 256 * 1024
 
 function json(res: ServerResponse, status: number,
-  body: ManualSyncResult | { summary: string } | { error: string } | { entries: string[]; values?: Record<string, string>; stale?: string[] }) {
+  body: ManualSyncResult | { summary: string } | { error: string } | ScopeListResult | { entries: string[] }) {
   if (res.destroyed) return
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -41,7 +42,7 @@ export interface SyncRoute {
 
 export type RunWebSync = (input: ManualSyncInput, signal: AbortSignal, channel: 'web') => Promise<ManualSyncResult>
 type ListCredentials = (direction: ManualSyncInput['direction'], signal: AbortSignal) => Promise<{ entries: string[] }>
-type ListSettings = () => Promise<{ entries: string[]; values?: Record<string, string>; stale?: string[] }> | { entries: string[]; values?: Record<string, string>; stale?: string[] }
+type ListSettings = (signal: AbortSignal) => Promise<ScopeListResult> | ScopeListResult
 
 export function registerSyncRoute(webServer: { register(route: SyncRoute): () => void },
   runSync: RunWebSync, autoStatus?: () => string, listCredentials?: ListCredentials,
@@ -83,7 +84,7 @@ export function registerSyncRoute(webServer: { register(route: SyncRoute): () =>
             (confirmation !== undefined && (typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)))) {
           return json(res, 400, { error: '同步请求格式无效。' })
         }
-        if (action === 'list' && scope === 'settings' && listSettings) return json(res, 200, await listSettings())
+        if (action === 'list' && scope === 'settings' && listSettings) return json(res, 200, await listSettings(cancellation.signal))
         if (action === 'list' && listCredentials) {
           return json(res, 200, await listCredentials(direction, cancellation.signal))
         }
