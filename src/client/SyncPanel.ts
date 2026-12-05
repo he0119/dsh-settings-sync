@@ -425,14 +425,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     )
   }
 
-  /** 凭据现在和配置一起在同步范围里勾选，这里只说明一句。 */
-  function credentialNote() {
-    const heading = `${prefix}-credentials`
-    return h('section', { className: `${prefix}__group`, 'aria-labelledby': heading },
-      h('h3', { id: heading }, t('credentialsOperations')),
-      h('p', { className: `${prefix}__hint` }, t('credentialsIntroduction')),
-    )
-  }
 
   return h('section', { className: prefix, 'aria-label': t('title') },
     h('style', null, styles),
@@ -505,6 +497,5 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       ),
     ),
     settingsActions(),
-    credentialNote(),
   )
 }
