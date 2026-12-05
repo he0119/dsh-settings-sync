@@ -202,14 +202,12 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       return remote ? decodeSnapshot(remote.bytes, key).credentials : emptyCredentials()
     }
     if (listOnly) {
-      // 同步范围列出配置和凭据两边可选项；读不到凭据时只列配置。
+      // 同步范围只用本机凭据文件：列出本机能上传的凭据，不读远端，也不碰网络。
       const config = await listEntries()
       if (!credentialStore) return config
       try {
-        const saved = await remoteCredentials()
-        const listed = scopedNames(saved)
-        const names = await readSource('push', saved)
-        return listEntries(names.filter(name => listed.includes(name)))
+        const names = await readSource('push', emptyCredentials())
+        return listEntries(names)
       } catch (error) {
         if (!(error instanceof SyncError)) throw error
         return config
@@ -251,7 +249,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       if (!config.sync.auto.get()) return '自动同步已关闭。'
       return autoStatus?.target === autoTarget() ? autoStatus.summary : '等待第一次自动检查。'
     }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true),
-    () => runSync({ direction: 'push', scope: 'settings' }, AbortSignal.timeout(10_000), 'web', true)), 'settings sync web route')
+    () => runSync({ direction: 'push', scope: 'settings' }, AbortSignal.timeout(5_000), 'web', true)), 'settings sync web route')
   })
   ctx.effect(() => {
     const timer = setInterval(async () => {
