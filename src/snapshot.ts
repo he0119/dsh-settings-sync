@@ -9,8 +9,7 @@ export type { PatchConfig } from './patch-view.ts'
 
 /** 加密快照的大小上限。配置和凭据同在一份快照里，所以凭据也受这个上限约束。 */
 export const MAX_SNAPSHOT_BYTES = 256 * 1024
-const HEADER = Buffer.from('DSH-settings-sync/2\n')
-const LEGACY_HEADER = Buffer.from('DSH-settings-sync/1\n')
+const HEADER = Buffer.from('DSH-settings-sync/1\n')
 const IV_LENGTH = 12
 const TAG_LENGTH = 16
 const ENTRY_ID = /^[A-Za-z0-9_@][A-Za-z0-9_@/.-]{0,99}$/
@@ -87,9 +86,6 @@ export function encodeSnapshot(contents: SnapshotContents, key: SnapshotKey) {
 
 /** 解出快照里的配置条目和凭据。 */
 export function decodeSnapshot(bytes: Buffer, key: SnapshotKey): { entries: Map<string, PatchConfig>; credentials: SnapshotCredentials } {
-  if (bytes.subarray(0, LEGACY_HEADER.length).equals(LEGACY_HEADER)) {
-    throw new SyncError('远端快照由旧版本上传，当前版本读不了。请两台设备都升级后重新上传一次。')
-  }
   try {
     const offset = HEADER.length + IV_LENGTH + TAG_LENGTH
     if (bytes.length <= offset || bytes.length > MAX_SNAPSHOT_BYTES ||

@@ -2,8 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-config-editor'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { createHash } from 'node:crypto'
-import { credentialKey, credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
+import { credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
 import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentials-local'
 import Schema from '@deepseek-ai/schemastery'
 import { SyncError } from './error.ts'
@@ -127,8 +126,6 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   /** 统一同步里凭据那一行的摘要，和单独同步凭据时保持同一句话。 */
   const countsText = ({ added, replaced }: { added: number; replaced: number }) =>
     `凭据：新增 ${added} 项，覆盖同名凭据 ${replaced} 项。`
-  const passwordRecord = (url: string, username: string) => credentialKey('dsh-settings-sync',
-    `webdav-${createHash('sha256').update(JSON.stringify([url, username])).digest('hex')}`)
   function runSync(input: ManualSyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<ManualSyncResult>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly: true): Promise<{ entries: string[] }>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<{ summary: string }>
@@ -159,17 +156,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       try {
         let password: string | undefined
         if (username) {
-          const provider = ctx.get('credentials')
-          const name = credentialRef(ref)
-          const configured = await provider?.resolve(name)
-          if (configured?.source === 'file' || passwordRef.get().trim()) {
-            password = configured?.value ?? await resolveCredentialRef(ctx, name)
-          } else {
-            const record = await provider?.readRecord(passwordRecord(url.href, username))
-            const payload = record?.kind === 'grant' ? record.payload : undefined
-            const legacy = payload && typeof payload === 'object' && 'password' in payload ? payload.password : undefined
-            password = typeof legacy === 'string' ? legacy : configured?.value ?? await resolveCredentialRef(ctx, name)
-          }
+          password = await resolveCredentialRef(ctx, credentialRef(ref))
         }
         const secret = await resolveCredentialRef(ctx, credentialRef(keyEnv.get()))
         return { password, secret }
