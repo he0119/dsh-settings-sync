@@ -1,4 +1,4 @@
-import { SyncError } from './error.ts'
+import { MissingEntryError, SyncError } from './error.ts'
 import { createHmac, randomBytes } from 'node:crypto'
 import { deepEqual, diffConfig, displayValue, flattenConfig, mergeConfig, setPath } from './patch-view.ts'
 import type { PatchConfig, PatchValue } from './patch-view.ts'
@@ -153,6 +153,13 @@ function entryCount(changes: readonly EntryChange[]) {
   return new Set(changes.map(change => change.id)).size
 }
 
+/** 下载一轮的结果：写进去了哪些、哪些条目本机没有而跳过、真失败停在哪一条。 */
+interface PullOutcome {
+  applied: string[]
+  skipped: string[]
+  failure?: { id: string; reason?: string }
+}
+
 export function createSync(access: PatchAccess, shared?: { current: boolean }) {
   const confirmationSecret = randomBytes(32)
   const busy = shared ?? { current: false }
@@ -160,8 +167,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
   const baseline: Baseline = new Map()
 
   async function applyPull(changes: readonly EntryChange[], rawLocal: ReadonlyMap<string, PatchConfig>,
-    remote: ReadonlyMap<string, PatchConfig>, signal?: AbortSignal, checkActive?: () => void) {
+    remote: ReadonlyMap<string, PatchConfig>, signal?: AbortSignal, checkActive?: () => void): Promise<PullOutcome> {
     const applied: string[] = []
+    const skipped: string[] = []
     const overlay = overlayFor(changes)
     for (const [id, config] of [...overlay].sort(([left], [right]) => left < right ? -1 : 1)) {
       const next = mergeConfig(rawLocal.get(id) ?? {}, config) as PatchConfig
@@ -170,12 +178,17 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       try {
         await access.write(id, next)
       } catch (error) {
-        return { applied, failure: { id, reason: error instanceof SyncError ? error.message : undefined } }
+        // 本机没有这个条目（目标设备没装对应插件）：跳过它，后面的条目照常写。
+        if (error instanceof MissingEntryError) {
+          skipped.push(id)
+          continue
+        }
+        return { applied, skipped, failure: { id, reason: error instanceof SyncError ? error.message : undefined } }
       }
       applied.push(...changes.filter(change => change.id === id).map(changeId))
     }
     void remote
-    return { applied }
+    return { applied, skipped }
   }
 
   function fullKey(id: string, path: string) {
@@ -189,6 +202,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
     const push: EntryChange[] = []
     const pull: EntryChange[] = []
     const conflicts: string[] = []
+    let skippedText = ''
     for (const id of new Set([...local.keys(), ...remote.keys()])) {
       const left = flattenConfig(local.get(id) ?? {})
       const right = flattenConfig(remote.get(id) ?? {})
@@ -208,12 +222,15 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       }
     }
     if (pull.length) {
-      const { applied, failure } = await applyPull(pull, rawLocal, remote, signal, checkActive)
+      const { applied, skipped, failure } = await applyPull(pull, rawLocal, remote, signal, checkActive)
       if (failure) {
         throw new SyncError(`自动下载在「${failure.id}」处中断。${failure.reason ?? '请检查本机配置。'}`)
       }
       for (const change of pull) if (change.after !== undefined) baseline.set(fullKey(change.id, change.path.join(BASELINE_SEP)), change.after)
       void applied
+      if (skipped.length) {
+        skippedText = `跳过 ${skipped.length} 个本机没有的条目：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? ' 等' : ''}。`
+      }
     }
     if (push.length) {
       signal?.throwIfAborted()
@@ -227,7 +244,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       for (const change of push) if (change.after !== undefined) baseline.set(fullKey(change.id, change.path.join(BASELINE_SEP)), change.after)
     }
     const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_PREVIEW_LINES).join('、')}${conflicts.length > MAX_PREVIEW_LINES ? ' 等' : ''}。` : ''
-    return { summary: `自动同步上传 ${push.length} 项，下载 ${pull.length} 项。${notes}` }
+    return { summary: `自动同步上传 ${push.length} 项，下载 ${pull.length} 项。${skippedText}${notes}` }
   }
 
   function sync(options: SyncOptions & ManualSyncInput): Promise<ManualSyncResult>
@@ -317,16 +334,24 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
         ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark }
         : null
       if (changes.length) {
-        const { applied, failure } = await applyPull(changes, rawLocal, saved, signal, checkActive)
+        const { applied, skipped, failure } = await applyPull(changes, rawLocal, saved, signal, checkActive)
+        const skippedText = skipped.length
+          ? `本机没有 ${skipped.length} 个条目，已跳过：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? ' 等' : ''}。`
+          : ''
         if (failure) {
           const reason = failure.reason ?? 'DSH 拒绝了这个条目的写入。请检查插件版本与配置覆盖。'
           const done = applied.length ? `已保存：${applied.join('、')}。` : '尚未保存任何配置。'
           const credentialDone = credentialWork ? '凭据已经写入本机文件。' : ''
-          return withCredentials({ summary: `同步停在「${failure.id}」。${reason}${done}${credentialDone}`, changed: names, applied },
+          return withCredentials({ summary: `同步停在「${failure.id}」。${reason}${skippedText}${done}${credentialDone}`, changed: names, applied },
             credentialPart)
         }
-        return withCredentials({ summary: `已应用 ${applied.length} 项配置。${keptText}`, changed: names, applied },
-          credentialPart)
+        // 跳过的条目这次本来就不写，不算进「要应用的配置」，页面按成功显示。
+        const skippedIds = new Set(skipped)
+        return withCredentials({
+          summary: `已应用 ${applied.length} 项配置。${skippedText}${keptText}`,
+          changed: changes.filter(change => !skippedIds.has(change.id)).map(changeId),
+          applied,
+        }, credentialPart)
       }
       return withCredentials({ summary: '没有需要同步的配置。', changed: [], applied: [] }, credentialPart)
     } finally {

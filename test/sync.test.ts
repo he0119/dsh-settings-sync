@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { SyncError } from '../src/error.ts'
+import { MissingEntryError, SyncError } from '../src/error.ts'
 import { decodeSnapshot, encodeSnapshot } from '../src/snapshot.ts'
 import { createSync } from '../src/sync.ts'
 import type { PatchAccess } from '../src/sync.ts'
@@ -224,6 +224,35 @@ test('a pull reports the entries it could not write', async () => {
   const result = await sync({ ...args, confirmation: preview.confirmation })
   assert.deepEqual(result.applied, [])
   assert.match(result.summary, /同步停在「locale」/)
+})
+
+test('download skips entries this device does not have and writes the rest', async () => {
+  const { access, files } = fixture({ 'ui-theme': { preference: 'system' } })
+  const skipping: PatchAccess = {
+    read: access.read,
+    async write(id, config) {
+      if (id === 'im-qqbot') throw new MissingEntryError(`本机没有条目「${id}」，这条配置已跳过。`)
+      await access.write(id, config)
+    },
+  }
+  const incoming: Record<string, PatchConfig> = {
+    'im-qqbot': { appId: '1906267114' },
+    'ui-theme': { preference: 'dark' },
+  }
+  const remote = transport(encodeSnapshot({ entries: new Map(Object.entries(incoming)), credentials: { refs: {}, records: {} } }, key))
+  const sync = createSync(skipping)
+  const args = { direction: 'pull' as const, url: 'https://dav.test/settings.bin', key, access: skipping, transport: remote.transport }
+
+  const preview = await sync(args)
+  assert.deepEqual(preview.changed.sort(), ['im-qqbot:appId', 'ui-theme:preference'])
+
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual(result.applied, ['ui-theme:preference'])
+  assert.deepEqual(result.changed, ['ui-theme:preference'])
+  assert.match(result.summary, /已应用 1 项配置。/)
+  assert.match(result.summary, /本机没有 1 个条目，已跳过：im-qqbot。/)
+  assert.deepEqual(files.get('ui-theme'), { preference: 'dark' })
+  assert.equal(files.has('im-qqbot'), false)
 })
 
 test('手动同步把配置和凭据放在同一次预览里，确认值绑定两边', async () => {
