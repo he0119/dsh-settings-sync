@@ -49,6 +49,7 @@ test('push previews only counts and merges selected credentials into encrypted r
   const preview = await run(push)
   assert.deepEqual(preview.changed, marker)
   assert.deepEqual(preview.applied, [])
+  assert.deepEqual(preview.credentialCounts, { added: 1, replaced: 1 })
   assert.match(preview.summary, /新增 1 项，覆盖同名凭据 1 项。/)
   assert.doesNotMatch(JSON.stringify(preview), /FAKE_KEY|testing\/access|pretend-|never-upload-/)
   assert.equal(writes(), 0)

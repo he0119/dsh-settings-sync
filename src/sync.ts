@@ -29,6 +29,7 @@ export interface ManualSyncResult {
   changed: string[]
   applied: string[]
   confirmation?: string
+  credentialCounts?: { added: number; replaced: number }
 }
 
 type AutoSyncResult = { summary: string }

@@ -304,7 +304,10 @@ export function createCredentialSync() {
         }
         if (confirmation === undefined) {
           const action = direction === 'push' ? '将合并到远端凭据快照。' : '将合并到本机凭据文件。同步不会保留覆盖前的值。'
-          return { summary: `${action}${counts}请确认后再应用。`, changed, applied: [], confirmation: token.toString('hex') }
+          return {
+            summary: `${action}${counts}请确认后再应用。`, changed, applied: [], confirmation: token.toString('hex'),
+            credentialCounts: { added, replaced },
+          }
         }
         checkSignal(signal)
         if (typeof output !== 'string') await transport.write(output, remote)
