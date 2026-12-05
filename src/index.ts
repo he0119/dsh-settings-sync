@@ -133,10 +133,32 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     const { direction, confirmation } = input
     const { url: configuredUrl, username: configuredUsername, passwordRef, keyEnv, localOnly } = config.sync
     const ref = passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
+    const username = configuredUsername.get()
+    const signal = AbortSignal.any([callerSignal, unload.signal, AbortSignal.timeout(30_000)])
+    // 凭据文件只在能确认是本机凭据存储时才有意义；本地那一段远端部分来自同一份加密快照。
+    const provider = ctx.get('credentials')
+    const credentialStore = provider instanceof LocalCredentialProvider ? resolveSpec(provider.config).filename : undefined
+    const readSource = async (direction: 'push' | 'pull', saved: SnapshotCredentials, runSignal?: AbortSignal) => {
+      if (!credentialStore) throw new SyncError('凭据同步需要 DSH 的本地凭据存储。')
+      const { entries } = await readCredentialSource({ direction, filename: credentialStore, saved,
+        signal: runSignal ?? signal })
+      return credentialNames(entries)
+    }
+    // 同步范围是本机的清单：不读远端、不碰网络，也不要求先填地址、密钥或密码。
+    if (listOnly) {
+      const config = await listEntries()
+      if (!credentialStore) return config
+      try {
+        const names = await readSource('push', emptyCredentials())
+        return listEntries(names)
+      } catch (error) {
+        if (!(error instanceof SyncError)) throw error
+        return config
+      }
+    }
     const url = snapshotUrl(configuredUrl.get())
     // 用户填的是上级目录；快照放在插件自己那一层，第一次写入前建出来。
     const directory = syncDirectoryUrl(configuredUrl.get())
-    const username = configuredUsername.get()
     const destination = configuredUrl.get()
     const selection = JSON.stringify([localOnly.get()])
     const checkActive = () => {
@@ -150,7 +172,6 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       }
     }
     if (username && /[:\x00-\x1f\x7f]/.test(username)) throw new SyncError('WebDAV 用户名不能含冒号或控制字符。')
-    const signal = AbortSignal.any([callerSignal, unload.signal, AbortSignal.timeout(30_000)])
     const credentials = async () => {
       try {
         let password: string | undefined
@@ -167,9 +188,6 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     if (username && !password) throw new SyncError('WebDAV 密码未配置。请在插件的同步配置面板保存密码。')
     const key = encryptionKey(secret)
     signal.throwIfAborted()
-    // 凭据文件只在能确认是本机凭据存储时才有意义；本地那一段远端部分来自同一份加密快照。
-    const provider = ctx.get('credentials')
-    const credentialStore = provider instanceof LocalCredentialProvider ? resolveSpec(provider.config).filename : undefined
     /** 这会儿在同步范围里的凭据名字；统一同步只搬这些。 */
     const scopedNames = (saved: SnapshotCredentials) => {
       const state = localOnlyState(localOnly.get())
@@ -179,28 +197,10 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       } as Parameters<typeof scopeCredentialNames>[0]
       return scopeCredentialNames(entries, state)
     }
-    const readSource = async (direction: 'push' | 'pull', saved: SnapshotCredentials, runSignal?: AbortSignal) => {
-      if (!credentialStore) throw new SyncError('凭据同步需要 DSH 的本地凭据存储。')
-      const { entries } = await readCredentialSource({ direction, filename: credentialStore, saved,
-        signal: runSignal ?? signal })
-      return credentialNames(entries)
-    }
     /** 读远端快照里的凭据；远端还没有快照时就是空的一本。 */
     const remoteCredentials = async (): Promise<SnapshotCredentials> => {
       const remote = await webdav(url, { username, password, signal, directory }).read()
       return remote ? decodeSnapshot(remote.bytes, key).credentials : emptyCredentials()
-    }
-    if (listOnly) {
-      // 同步范围只用本机凭据文件：列出本机能上传的凭据，不读远端，也不碰网络。
-      const config = await listEntries()
-      if (!credentialStore) return config
-      try {
-        const names = await readSource('push', emptyCredentials())
-        return listEntries(names)
-      } catch (error) {
-        if (!(error instanceof SyncError)) throw error
-        return config
-      }
     }
     // 手动同步把凭据一起带上，写进同一份加密快照；自动同步只碰配置，凭据只提示有几项有变化。
     const manual = input.direction !== 'auto'
