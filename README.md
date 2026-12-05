@@ -1,6 +1,6 @@
 # 配置同步
 
-通过 WebDAV 在两台设备之间同步 profile 的插件配置。同步对象是 profile 补丁文件（`cordis.patch.yml`）里每个条目的 `config` 段：默认全部同步，可以把条目或键标成「仅本机」留在原设备。远端文件使用 AES-256-GCM 加密，网页端先预览再确认写入。
+通过 WebDAV 在设备之间同步 profile 的插件配置和本机凭据。配置的范围是 profile 补丁文件（`cordis.patch.yml`）里每个条目的 `config` 段，凭据按名字列出；两者都默认全部同步，可以在同步范围里把条目、键或凭据标成「仅本机」留在原设备。远端只有一份 AES-256-GCM 加密的快照，网页端先预览再确认写入。
 
 ## 安装
 
@@ -14,7 +14,7 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 
 ## 配置
 
-在 WebDAV 服务器上创建存放快照的目录。可在终端用 `openssl rand -hex 32` 生成一次密钥，在两台设备的插件详情页填写同一份「同步加密密钥」。也可以通过本机凭据存储或启动环境设置 `DSH_SETTINGS_SYNC_KEY`。
+准备一个 WebDAV 账号，并想在哪个目录下存放同步文件。目录不存在的部分第一次上传时会自动建出来。可在终端用 `openssl rand -hex 32` 生成一次密钥，在两台设备的插件详情页填写同一份「同步加密密钥」。也可以通过本机凭据存储或启动环境设置 `DSH_SETTINGS_SYNC_KEY`。
 
 在两台设备的插件详情页找到「同步配置」，填写 HTTPS WebDAV 目录地址。插件会在里面自建 `dsh-settings-sync` 文件夹，同步文件 `dsh-settings.bin` 放在那里面；第一次上传时目录不存在会自动建出来，所以不需要事先手动创建。地址没写结尾斜杠也按目录处理，填 `…/dav` 和 `…/dav/` 是同一个地方。服务器需要登录时，同时填写用户名和密码，再点击「保存设置」。密码保存在 DSH 凭据存储中，留空会保留已保存的密码。使用启动环境时可继续通过 `DSH_SETTINGS_SYNC_PASSWORD` 提供密码。
 
@@ -24,20 +24,20 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 - id: settings-sync
   config:
     sync:
-      url: https://dav.example.com/dsh/settings.bin
+      url: https://dav.example.com/dsh/
       username: alice
       localOnly:
         - session-manager:sync.machineId
         - tailnet-admin
 ```
 
-`sync.passwordRef` 可指定 WebDAV 密码的凭据引用名，默认是 `DSH_SETTINGS_SYNC_PASSWORD`。已有 `sync.passwordEnv` 配置仍可读取。`sync.keyEnv` 可指定加密密钥的凭据名。两台设备需要使用同一个文件地址和同一份加密密钥。
+`sync.passwordRef` 可指定 WebDAV 密码的凭据引用名，默认是 `DSH_SETTINGS_SYNC_PASSWORD`。已有 `sync.passwordEnv` 配置仍可读取。`sync.keyEnv` 可指定加密密钥的凭据名。两台设备需要填写同一个目录地址和使用同一份加密密钥。
 
 ## 使用
 
 - 默认同步本机补丁文件里的全部条目。第一次同步时请先手动上传一次，远端有了快照之后再按需开启自动同步。
 - 自动同步默认关闭。启用并保存「自动同步」后，DSH 在运行期间每分钟检查一次。只有一边改动的键会自动同步；两边把同一个键改成不同值时，需要手动确认。DSH 重启后从两边相同的键重新建立比较基准，仍有差异的键需要手动确认。
-- 确认插件已启用，在网页端打开 **插件 → 配置同步**，找到「同步配置」。点击「预览上传」或「预览下载」，检查会改动的条目和键，再点击「确认上传」或「确认下载」。点击「取消」可放弃这次预览。
+- 确认插件已启用，在网页端打开 **插件 → 配置同步**，找到「同步配置」。点击「预览上传」或「预览下载」，检查会改动的条目、键和凭据，再点击「确认上传」或「确认下载」。点击「取消」可放弃这次预览。
 ## 同步范围
 
 「同步范围」列出本机补丁文件里所有可同步的条目和本机凭据，按条目、键逐层展开，默认全部参与同步。取消勾选一个条目、一个键或一项凭据，它就变成「仅本机」：不上传，也不会被下载覆盖。分组行上的数字是「仅本机 / 总数」。
@@ -54,7 +54,7 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 
 目标设备没有安装的插件，其条目在下载时会跳过，并在结果里报告。下载按条目合并：快照里有、本机没有的键会新增，本机有、快照里没有的键保留原值。上传同样只覆盖快照里本机有的条目，其他条目留在远端。把已经上传过的条目改成仅本机，不会删除远端已有的那一份；要清掉请先在远端删除或改写快照。加密快照最多 256 KiB。
 
-### 凭据同步
+### 凭据
 
 凭据和配置走同一次手动同步，勾选在「同步范围」里完成：凭据挂在「凭据」分组下，显示的是名称，
 取消勾选就留在本机。点「预览上传」或「预览下载」，预览里会同时列出将改动的配置条目和凭据（凭据只报
@@ -70,7 +70,7 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 
 ## 与旧版本
 
-快照内容从「设置字段 → 值」改成「条目 → config 子树」，文件头升到 `DSH-settings-sync/2`。旧快照会被明确拒绝，两台设备都升级后请重新上传一次。配置里的 `sync.fields` 和 `sync.groupRules` 不再使用，重启后按新的 `sync.localOnly` 处理。
+快照内容从「设置字段 → 值」改成「条目 → config 子树」，文件头升到 `DSH-settings-sync/2`。旧快照会被明确拒绝，两台设备都升级后请重新上传一次。快照位置也改了：以前填的那个文件夹下直接放 `dsh-settings.bin`，现在放在插件自建的 `dsh-settings-sync/dsh-settings.bin` 里；填的地址现在只当上级目录，写到 `settings.bin` 结尾的也要改成目录。远端旧位置的 `dsh-settings.bin` 不再读取，可以删掉。配置里的 `sync.fields` 和 `sync.groupRules` 不再使用，重启后按新的 `sync.localOnly` 处理。
 
 ## 开发
 
