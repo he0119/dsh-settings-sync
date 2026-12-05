@@ -46,8 +46,7 @@ The device-only list can also live in the configuration patch:
 ```
 
 `sync.passwordRef` names the credential reference for the WebDAV password; the default is
-`DSH_SETTINGS_SYNC_PASSWORD`. The existing `sync.passwordEnv` setting is still read. `sync.keyEnv`
-names the credential for the encryption key. Both devices need the same folder and the same
+`DSH_SETTINGS_SYNC_PASSWORD`. `sync.keyEnv` names the credential for the encryption key. Both devices need the same folder and the same
 encryption key.
 
 ## Usage

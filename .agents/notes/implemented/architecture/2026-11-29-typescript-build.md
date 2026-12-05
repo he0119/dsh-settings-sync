@@ -5,7 +5,7 @@ Status: implemented
 ## Problem
 
 宿主和浏览器共享同一个插件包，由不同的加载器读入。宿主用 Node.js 加载 JavaScript 模块，网页用 DSH
-的模块加载器注册浏览器插件。迁移到 TypeScript 要维持这两条加载路径，以及已安装插件使用的包入口。
+的模块加载器注册浏览器插件。迁移到 TypeScript 要维持这两条加载路径和包的导出入口。
 
 ## Decision
 

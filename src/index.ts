@@ -28,7 +28,6 @@ export const Config = Schema.object({
     auto: Schema.boolean().default(false).description('Automatically sync changes while DSH is running').volatile(),
     username: Schema.string().default('').description('WebDAV username, if required').volatile(),
     passwordRef: Schema.string().default('').description('WebDAV password credential reference').volatile(),
-    passwordEnv: Schema.string().default('').description('Legacy WebDAV password credential reference').volatile(),
     keyEnv: Schema.string().default('DSH_SETTINGS_SYNC_KEY').volatile(),
     localOnly: Schema.array(Schema.string()).default([])
       .description('Entries or key paths that stay on this machine, in entryId or entryId:key.path form').volatile(),
@@ -132,8 +131,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   async function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false)
     : Promise<ManualSyncResult | { summary: string } | { entries: string[] }> {
     const { direction, confirmation } = input
-    const { url: configuredUrl, username: configuredUsername, passwordRef, passwordEnv, keyEnv, localOnly } = config.sync
-    const ref = passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
+    const { url: configuredUrl, username: configuredUsername, passwordRef, keyEnv, localOnly } = config.sync
+    const ref = passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
     const url = snapshotUrl(configuredUrl.get())
     // 用户填的是上级目录；快照放在插件自己那一层，第一次写入前建出来。
     const directory = syncDirectoryUrl(configuredUrl.get())
@@ -146,7 +145,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       }
       if (direction === 'auto' && (!config.sync.auto.get() || configuredUrl.get() !== destination ||
           configuredUsername.get() !== username ||
-          (passwordRef.get().trim() || passwordEnv.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD') !== ref)) {
+          (passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD') !== ref)) {
         throw new SyncError('同步设置已更改，本轮自动同步已停止。')
       }
     }

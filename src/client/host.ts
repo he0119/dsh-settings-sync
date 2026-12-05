@@ -8,7 +8,6 @@ interface SyncSettings {
   auto?: boolean
   localOnly?: string[]
   passwordRef?: string
-  passwordEnv?: string
   keyEnv?: string
 }
 
