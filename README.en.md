@@ -58,9 +58,9 @@ encryption key.
   same key, confirm manually. After DSH restarts, the comparison baseline is rebuilt from the keys
   that are the same on both sides, and keys that still differ need manual confirmation.
 - With the plugin enabled, open **Plugins → Sync settings** in the web UI and find "Sync settings".
-  Click "Preview upload" or "Preview download", review the entries, keys and credentials that would
-  change, then
-  click "Confirm upload" or "Confirm download". "Cancel" discards the preview.
+  Click "Preview upload" or "Preview download", scroll through every configuration key that would
+  change and the credential change counts, then click "Confirm upload" or "Confirm download".
+  "Cancel" discards the preview.
 ## What gets synced
 
 Sync scope lists the syncable entries, keys and credentials from this device's patch file, local

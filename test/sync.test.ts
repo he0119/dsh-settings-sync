@@ -102,6 +102,38 @@ test('a preview stops applying once the local patch changed', async () => {
   assert.equal(remote.state.writes, 0)
 })
 
+test('manual upload and download previews list every changed key without exposing text values', async () => {
+  const names = Array.from({ length: 25 }, (_, index) => `key${String(index).padStart(2, '0')}`)
+  const settings = Object.fromEntries(names.map(name => [name, `private-text-${name}`]))
+  for (const direction of ['push', 'pull'] as const) {
+    const { access, written } = fixture({ demo: direction === 'push' ? settings : {} })
+    const remote = transport(encodeSnapshot({ entries: new Map([['demo', direction === 'pull' ? settings : { unchanged: true }]]),
+      credentials: { refs: {}, records: {} } }, key))
+    const sync = createSync(access)
+    const preview = await sync({ direction, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport })
+    assert.deepEqual(preview.changed, names.map(name => `demo:${name}`))
+    assert.deepEqual(preview.summary.split('\n').filter(line => line.startsWith('- ')),
+      names.map(name => `- demo:${name}（未设置 → 文本值）`))
+    assert.doesNotMatch(preview.summary, /private-text|另有.*项/)
+    assert.ok(preview.confirmation)
+    assert.equal(remote.state.writes, 0)
+    assert.deepEqual(written, [])
+  }
+})
+
+test('automatic status still limits the number of displayed conflict keys', async () => {
+  const names = Array.from({ length: 25 }, (_, index) => `key${String(index).padStart(2, '0')}`)
+  const { access, written } = fixture({ demo: Object.fromEntries(names.map(name => [name, true])) })
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', Object.fromEntries(names.map(name => [name, false]))]]),
+    credentials: { refs: {}, records: {} } }, key))
+  const sync = createSync(access)
+  const status = await sync({ direction: 'auto', url: 'https://dav.test/settings.bin', key, access, transport: remote.transport })
+  assert.match(status.summary, new RegExp(`需要手动确认：${names.slice(0, 20).map(name => `demo:${name}`).join('、')} 等。`))
+  assert.doesNotMatch(status.summary, /demo:key20/)
+  assert.equal(remote.state.writes, 0)
+  assert.deepEqual(written, [])
+})
+
 test('automatic sync copies one-sided changes and reports conflicts', async () => {
   const { access, files } = fixture({
     'ui-theme': { preference: 'dark' },

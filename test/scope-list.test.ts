@@ -201,6 +201,7 @@ test('本机独有凭据按同步范围上传，排除项留在本机', async t 
   assert.equal(preview.status, 200, JSON.stringify(preview.body))
   const result = preview.body as { summary: string; confirmation: string }
   assert.match(result.summary, /凭据：新增 1 项/); assert.equal(writes, 0)
+  assert.doesNotMatch(JSON.stringify(preview.body), /fake-local|fake-excluded/)
   assert.equal((await host.post({ ...request, confirmation: result.confirmation })).status, 200)
   assert.equal(writes, 1)
   assert.deepEqual(decodeSnapshot(bytes!, key).credentials.refs, { LOCAL_REF: 'fake-local' })
