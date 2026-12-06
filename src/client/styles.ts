@@ -16,6 +16,7 @@ export const styles = [
   '.dsh-settings-sync__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }',
   '.dsh-settings-sync__scope-heading { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; }',
   '.dsh-settings-sync__preview { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 8px; }',
+  '.dsh-settings-sync__preview-scroll { min-inline-size: 0; max-block-size: min(50vh, 24rem); overflow: auto; }',
   '.dsh-settings-sync__credential-picker:not([hidden]) { display: grid; min-width: 0; gap: 8px; }',
   '.dsh-settings-sync__tree { display: grid; gap: 6px; min-width: 0; }',
   '.dsh-settings-sync__tree > ul { max-block-size: 18rem; overflow: auto; padding: 3px; }',

@@ -79,7 +79,7 @@ interface EntryChange {
 const FILE_MARKER = '凭据文件'
 const identity = (config: PatchConfig) => config
 const BASELINE_SEP = '\u001f'
-const MAX_PREVIEW_LINES = 20
+const MAX_AUTO_CONFLICTS = 20
 
 function filterAll(entries: ReadonlyMap<string, PatchConfig>, filter: Filter) {
   const result = new Map<string, PatchConfig>()
@@ -140,10 +140,8 @@ function planPull(local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<s
 }
 
 function summarize(changes: readonly EntryChange[]) {
-  const lines = changes.slice(0, MAX_PREVIEW_LINES).map(change =>
+  return changes.map(change =>
     `- ${changeId(change)}（${displayValue(change.before)} → ${displayValue(change.after)}）`)
-  if (changes.length > lines.length) lines.push(`- 另有 ${changes.length - lines.length} 项`)
-  return lines
 }
 
 function overlayFor(changes: readonly EntryChange[]) {
@@ -250,7 +248,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       await transport.write(encodeSnapshot({ entries: merged, credentials }, key), snapshot)
       for (const change of push) if (change.after !== undefined) baseline.set(fullKey(change.id, change.path.join(BASELINE_SEP)), change.after)
     }
-    const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_PREVIEW_LINES).join('、')}${conflicts.length > MAX_PREVIEW_LINES ? ' 等' : ''}。` : ''
+    const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${conflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
     return { summary: `自动同步上传 ${push.length} 项，下载 ${pull.length} 项。${skippedText}${notes}` }
   }
 
