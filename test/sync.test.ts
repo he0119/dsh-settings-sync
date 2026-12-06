@@ -210,6 +210,40 @@ test('local-only filters never reach the snapshot', async () => {
   assert.deepEqual(saved.get('session-manager'), { sync: { url: 'http://here.test' } })
 })
 
+test('manual and automatic uploads keep remote keys excluded by this device', async () => {
+  const { access, files } = fixture({ demo: { normal: 1, machine: 'here' } })
+  const remote = transport(encodeSnapshot({ entries: new Map<string, PatchConfig>([
+    ['demo', { normal: 0, machine: 'other', hidden: 'secret' }], ['remote-only', { key: true }],
+  ]), credentials: { refs: {}, records: {} } }, key))
+  const retainRemote = (value: PatchConfig) => stripPaths(value, [['hidden']])
+  const filter = (value: PatchConfig, id: string) => id === 'remote-only' ? {} : stripPaths(retainRemote(value), [['machine']])
+  const sync = createSync(access)
+  const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, filter, retainRemote }
+  const preview = await sync({ ...args, direction: 'push' })
+  assert.deepEqual(preview.changed, ['demo:normal'])
+  await sync({ ...args, direction: 'push', confirmation: preview.confirmation })
+  const verify = (normal: number) => {
+    const saved = decodeSnapshot(remote.state.bytes as Buffer, key).entries
+    assert.deepEqual(saved.get('demo'), { normal, machine: 'other' })
+    assert.deepEqual(saved.get('remote-only'), { key: true })
+  }
+  verify(1)
+  await sync({ ...args, direction: 'auto' })
+  files.set('demo', { normal: 2, machine: 'here' })
+  assert.match((await sync({ ...args, direction: 'auto' })).summary, /上传 1 项/)
+  verify(2)
+})
+
+test('manual preview reports no deletion for keys present only on the destination', async () => {
+  const { access } = fixture({ demo: { common: true, local: 1 } })
+  const remote = transport(encodeSnapshot({ entries: new Map(['demo'].map(id => [id, { common: true, remote: 2 }])),
+    credentials: { refs: {}, records: {} } }, key))
+  const sync = createSync(access)
+  const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport }
+  assert.deepEqual((await sync({ ...args, direction: 'push' })).changed, ['demo:local'])
+  assert.deepEqual((await sync({ ...args, direction: 'pull' })).changed, ['demo:remote'])
+})
+
 test('a pull reports the entries it could not write', async () => {
   const { access } = fixture({ 'ui-theme': { preference: 'system' } })
   const failing: PatchAccess = {

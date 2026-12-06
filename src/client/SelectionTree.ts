@@ -1,42 +1,38 @@
 import { createElement as h, Fragment, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { localOnlyState, nodeId, toggleLocalOnly } from '../local-only.ts'
+import { localOnlyState, toggleLocalOnly } from '../local-only.ts'
 import type { Translate } from './locales.ts'
 import { prefix } from './styles.ts'
+import { groupSelection, makeGroups } from './selection-tree-model.ts'
+import type { TreeEntry } from './selection-tree-model.ts'
+export type { TreeEntry } from './selection-tree-model.ts'
 
-export interface TreeEntry {
-  id: string
-  path: string[]
-}
-
-interface Group {
+interface LeafRowProps {
   label: string
-  groupId: string
-  children: Map<string, Node>
-  ids: string[]
+  title?: string
+  checked: boolean
+  disabled: boolean
+  onChange: (checked: boolean) => void
+  notes?: readonly string[]
+  value?: string
 }
 
-type Node = Group | { label: string; id: string }
-
-function makeGroups(entries: readonly TreeEntry[]) {
-  const root = new Map<string, Node>()
-  for (const { id, path } of entries) {
-    let children = root
-    for (let depth = 0; depth < path.length - 1; depth++) {
-      const label = path[depth]
-      const key = `group:${label}`
-      let group = children.get(key) as Group | undefined
-      if (!group) {
-        group = { label, groupId: nodeId(path.slice(0, depth + 1)), children: new Map(), ids: [] }
-        children.set(key, group)
-      }
-      group.ids.push(id)
-      children = group.children
-    }
-    children.set(`entry:${id}`, { label: path.at(-1) ?? id, id })
-  }
-  return root
+function LeafRow({ notes, value, ...choice }: LeafRowProps) {
+  const checkbox = useRef<HTMLSpanElement>(null)
+  const noteId = useId()
+  // 与分组同样使用官方控件内部的原生 input 关联说明，控件本身没有 describedBy 属性。
+  useLayoutEffect(() => {
+    const input = checkbox.current?.querySelector('input')
+    if (!input) return
+    if (notes?.length) input.setAttribute('aria-describedby', noteId)
+    else input.removeAttribute('aria-describedby')
+  })
+  return h('li', { className: `${prefix}__tree-leaf` },
+    h('span', { ref: checkbox }, h(Checkbox, choice)),
+    Boolean(notes?.length) && h('span', { id: noteId, className: `${prefix}__note` }, notes?.join(' · ')),
+    value !== undefined && h('span', { className: `${prefix}__value`, title: value }, value),
+  )
 }
 
 interface GroupRowProps {
@@ -46,6 +42,8 @@ interface GroupRowProps {
   toggle: () => void
   total: number
   note: string
+  ownNote?: string
+  ownValue?: string
   checked: boolean
   mixed: boolean
   disabled: boolean
@@ -53,17 +51,19 @@ interface GroupRowProps {
   children: ReactNode
 }
 
-function GroupRow({ t, label, open, toggle, total, note, checked, mixed, disabled, onChange, children }: GroupRowProps) {
+function GroupRow({ t, label, open, toggle, total, note, ownNote, ownValue, checked, mixed, disabled, onChange, children }: GroupRowProps) {
   const checkbox = useRef<HTMLSpanElement>(null)
   const branchId = useId()
   const noteId = `${branchId}-note`
+  const ownNoteId = `${branchId}-own-note`
   const disclosureLabel = t(open ? 'treeCollapse' : 'treeExpand').replace('{group}', () => label)
   // 控件库的复选框不接收混合态，只能写到原生 input 上。
   useLayoutEffect(() => {
     const input = checkbox.current?.querySelector('input')
     if (!input) return
     input.indeterminate = mixed
-    if (note) input.setAttribute('aria-describedby', noteId)
+    const descriptions = [note && noteId, ownNote && ownNoteId].filter(Boolean).join(' ')
+    if (descriptions) input.setAttribute('aria-describedby', descriptions)
     else input.removeAttribute('aria-describedby')
   })
   return h('li', null,
@@ -77,6 +77,8 @@ function GroupRow({ t, label, open, toggle, total, note, checked, mixed, disable
           disabled: disabled || (mixed === false && total === 0), onChange: () => onChange(!checked),
         })),
         note && h('span', { id: noteId, className: `${prefix}__note` }, note),
+        ownNote && h('span', { id: ownNoteId, className: `${prefix}__note` }, ownNote),
+        ownValue !== undefined && h('span', { className: `${prefix}__value`, title: ownValue }, ownValue),
       ),
     ),
     h('ul', { id: branchId, className: `${prefix}__tree-branch`, hidden: !open }, open && children),
@@ -154,12 +156,13 @@ interface TreeBaseProps {
   labelledBy: string
   /** 叶子节点的当前值摘要；没有就不显示。 */
   values?: Readonly<Record<string, string>>
-  /** 宿主算出的、在本机配置里找不到对应节点的规则。 */
-  stale?: readonly string[]
 }
 
 interface LocalOnlyTreeProps extends TreeBaseProps {
   kind: 'localOnly'
+  /** 宿主算出的、在已读取的清单中找不到对应节点的规则。 */
+  stale?: readonly string[]
+  incomplete?: boolean
   rules: readonly string[]
   onChange: (rules: string[]) => void
 }
@@ -175,9 +178,9 @@ export type SelectionTreeProps = LocalOnlyTreeProps | CredentialTreeProps
 
 export function SelectionTree(props: SelectionTreeProps) {
   const { t, entries, disabled, labelledBy } = props
-  const root = useMemo(() => makeGroups(entries), [entries])
+  const root = useMemo(() => makeGroups(entries, props.kind), [entries, props.kind])
   const [expansion, setExpansion] = useState(() => new Map<string, boolean>())
-  const shortCredentialList = props.kind === 'credentials' && entries.length <= 8
+  const shortList = entries.length <= 8
   const state = useMemo(() => props.kind === 'localOnly' ? localOnlyState(props.rules) : undefined,
     [props.kind, props.kind === 'localOnly' ? props.rules : undefined])
   const picked = new Set(props.kind === 'credentials' ? props.selection : [])
@@ -186,7 +189,7 @@ export function SelectionTree(props: SelectionTreeProps) {
 
   function toggle(path: string) {
     setExpansion(current => {
-      const open = current.get(path) ?? shortCredentialList
+      const open = current.get(path) ?? shortList
       const next = new Map(current)
       next.set(path, !open)
       return next
@@ -205,27 +208,23 @@ export function SelectionTree(props: SelectionTreeProps) {
     }
   }
 
-  function renderNodes(nodes: ReadonlyMap<string, Node>, parents: string[]): ReactNode {
+  function renderNodes(nodes: ReturnType<typeof makeGroups>, parents: string[]): ReactNode {
     return Array.from(nodes, ([key, node]) => {
       if ('id' in node) {
         const excluded = state?.isLocalOnly(node.id) ?? false
         const title = props.kind === 'localOnly'
-          ? (excluded ? `${t('localOnlyBadge')}：${state?.reasonFor(node.id) ?? node.id}` : node.id)
+          ? [excluded ? `${t('localOnlyBadge')}：${state?.reasonFor(node.id) ?? node.id}` : node.id, ...(node.notes ?? [])].join('\n')
           : undefined
         const checked = props.kind === 'credentials' ? picked.has(node.id) : !excluded
         const value = props.kind === 'localOnly' ? props.values?.[node.id] : undefined
-        return h('li', { key, className: `${prefix}__tree-leaf` },
-          h(Checkbox, {
-            label: node.label, title, checked,
-            disabled: disabled || (props.kind === 'credentials' && !checked && remaining <= 0),
-            onChange: next => changeLeaf(node.id, next),
-          }),
-          value ? h('span', { className: `${prefix}__value`, title: value }, value) : null,
-        )
+        return h(LeafRow, { key, label: node.label, title, checked, notes: node.notes, value,
+          disabled: disabled || (props.kind === 'credentials' && !checked && remaining <= 0),
+          onChange: next => changeLeaf(node.id, next),
+        })
       }
       const path = [...parents, key]
       const pathKey = JSON.stringify(path)
-      const open = expansion.get(pathKey) ?? shortCredentialList
+      const open = expansion.get(pathKey) ?? shortList
       const group = {
         key, t, label: node.label, open, total: node.ids.length, disabled,
         toggle: () => toggle(pathKey), children: open && renderNodes(node.children, path),
@@ -240,11 +239,15 @@ export function SelectionTree(props: SelectionTreeProps) {
           },
         })
       }
-      const excluded = node.ids.filter(id => state?.isLocalOnly(id)).length
+      const { excluded, checked, mixed } = groupSelection(node.ids, state)
       const note = excluded > 0
         ? t('treeGroupLocalOnly').replace('{count}', String(excluded)).replace('{total}', String(group.total))
         : ''
-      return h(GroupRow, { ...group, note, checked: excluded === 0, mixed: excluded > 0 && excluded < group.total,
+      const own = node.own
+      const ownNote = own && t('treeOwnValue').replace('{description}', () => [
+        ...(own.notes ?? []), state?.isLocalOnly(own.id) ? t('localOnlyBadge') : t('treeOwnValueSynced'),
+      ].join(' · '))
+      return h(GroupRow, { ...group, note, checked, mixed, ownNote, ownValue: own && props.values?.[own.id],
         onChange: next => props.onChange(toggleLocalOnly(props.rules, node.groupId, next)),
       })
     })
@@ -255,11 +258,12 @@ export function SelectionTree(props: SelectionTreeProps) {
     : null
   return h(Fragment, null,
     entries.length > 0 && h('div', { className: `${prefix}__tree` },
+      props.kind === 'localOnly' && props.incomplete && h('p', { className: `${prefix}__hint` }, t('treeIncompleteGroupHint')),
       h('ul', { className: `${prefix}__tree-branch`, 'aria-labelledby': labelledBy }, renderNodes(root, [])),
       summary && h('p', { role: 'status', className: `${prefix}__note` }, summary),
     ),
     stale.length > 0 && h('div', { className: `${prefix}__tree` },
-      h('p', { className: `${prefix}__hint` }, t('localOnlyStale')),
+      h('p', { className: `${prefix}__hint` }, t(props.kind === 'localOnly' && props.incomplete ? 'localOnlyUnmatched' : 'localOnlyStale')),
       h('ul', { className: `${prefix}__tree-branch` }, stale.map(raw =>
         h('li', { key: raw, className: `${prefix}__tree-leaf` }, h(Checkbox, {
           label: raw, checked: true, disabled,

@@ -1,5 +1,5 @@
 /**
- * 网页端的「同步范围」只读本机的东西：补丁文件里的条目和本机凭据文件里的名字。
+ * 网页端的「同步范围」合并本机与远端清单，远端不可用时仍返回本机条目。
  *
  * 这条用例把插件装进一个假的宿主容器，模拟一台还没填 WebDAV 地址、也没配同步密钥的机器。
  * 列范围要能返回条目；真正预览时才要求先有地址。旧实现把地址算在列范围之前，页面只能显示
@@ -10,10 +10,22 @@
 
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
+import { LocalCredentialProvider } from '@deepseek-ai/dsh-credentials-local'
 import type { SyncRoute } from '../src/web.ts'
 import * as plugin from '../src/index.ts'
+import { decodeSnapshot, encodeSnapshot, emptyCredentials } from '../src/snapshot.ts'
+import { buildScopeList } from '../src/scope-list.ts'
+import type { ScopeListResult } from '../src/scope-list.ts'
+import type { PatchConfig } from '../src/patch-view.ts'
+
+const key = Buffer.alloc(32, 7)
+const remoteUrl = 'https://dav.example.test/dsh/'
+const listRequest = { direction: 'push', scope: 'settings', action: 'list' }
 
 interface Reply {
   status: number
@@ -26,13 +38,19 @@ interface Harness {
 }
 
 /** 假宿主：仅提供插件要用的三个服务，配置补丁里放一条两个键的条目。 */
-async function harness(): Promise<Harness> {
+async function harness(sync: { url?: string; localOnly?: string[] } = {}, filename?: string): Promise<Harness> {
   const ctx = new Context()
-  for (const name of ['settings', 'configEditor', 'webServer']) ctx.provide(name)
-  ctx.set('settings', { describe: () => [] })
+  for (const name of ['settings', 'configEditor', 'webServer', 'credentials']) ctx.provide(name)
+  const credentialProvider = { resolve: async () => ({ value: key.toString('hex'), source: 'test' }) }
+  // 只模拟提供者的身份和连接密钥解析；同步读写仍走真实的临时凭据文件。
+  ctx.set('credentials', filename ? Object.assign(Object.create(LocalCredentialProvider.prototype),
+    credentialProvider, { config: { path: filename } }) : credentialProvider)
+  ctx.set('settings', { describe: () => [{ ns: 'demo', secrets: [{ path: ['secret'] }] }] })
   ctx.set('configEditor', {
-    configuration: () => [{ entry: { options: { id: 'demo' } }, override: { enabled: true, name: 'demo-name' } }],
-    entries: () => [],
+    configuration: () => [{ entry: { options: { id: 'demo' } }, override: { enabled: true, name: 'demo-name',
+      secret: 'local-secret', computed: { __jsExpr: 'local-expression' } } }],
+    entries: () => [{ options: { id: 'demo' } }, { options: { id: 'empty-plugin' } }],
+    editRow: () => assert.fail('列范围不能写本机'),
   })
   let route: SyncRoute | undefined
   ctx.set("webServer", {
@@ -41,7 +59,7 @@ async function harness(): Promise<Harness> {
       return () => { route = undefined }
     },
   })
-  ctx.plugin(plugin, { sync: {} })
+  ctx.plugin(plugin, { sync })
   for (let attempt = 0; attempt < 100 && route === undefined; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 10))
   }
@@ -78,6 +96,7 @@ test('没有地址和密钥也能列出同步范围', async t => {
   const reply = await host.post({ direction: 'push', scope: 'settings', action: 'list' })
   assert.equal(reply.status, 200)
   assert.deepEqual((reply.body as { entries: string[] }).entries, ['demo:enabled', 'demo:name'])
+  assert.equal((reply.body as ScopeListResult).remoteStatus, 'not-configured')
 })
 
 test('预览上传仍然要求先保存 WebDAV 地址', async t => {
@@ -86,4 +105,104 @@ test('预览上传仍然要求先保存 WebDAV 地址', async t => {
   const reply = await host.post({ direction: 'push', scope: 'settings' })
   assert.equal(reply.status, 422)
   assert.equal((reply.body as { error: string }).error, '请在插件的「同步配置」面板填写并保存 WebDAV 地址。')
+})
+
+test('读取远端快照时合并两端键、保留规则并隐藏秘密值，不写任何一端', async t => {
+  const bytes = encodeSnapshot({ entries: new Map<string, PatchConfig>([
+    ['demo', { enabled: false, remoteOnly: 'remote-text-value', secret: 'remote-secret' }],
+    ['empty-plugin', { foo: true }], ['missing-plugin', { foo: 1 }],
+    ['settings-sync', { url: 'remote-sync-address' }],
+  ]), credentials: { refs: { REMOTE_REF: 'remote-credential-secret' }, records: {} } }, key)
+  const fetcher = globalThis.fetch
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (url: string | URL, options?: RequestInit) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetcher(url, options)
+    assert.equal(String(url), `${remoteUrl}dsh-settings-sync/dsh-settings.bin`)
+    assert.equal(options?.method, 'GET')
+    calls++
+    return new Response(bytes, { status: 200 })
+  })
+  const host = await harness({ url: remoteUrl, localOnly: ['demo:remoteOnly', 'missing-plugin', 'removed'] })
+  t.after(() => host.dispose())
+  const reply = await host.post(listRequest)
+  assert.equal(reply.status, 200)
+  const result = reply.body as ScopeListResult
+  assert.deepEqual(result.entries, ['credentials:REMOTE_REF', 'demo:enabled', 'demo:name', 'demo:remoteOnly',
+    'empty-plugin:foo', 'missing-plugin:foo'])
+  assert.deepEqual(result.sources, { 'credentials:REMOTE_REF': 'remote', 'demo:enabled': 'both', 'demo:name': 'local',
+    'demo:remoteOnly': 'remote', 'empty-plugin:foo': 'remote', 'missing-plugin:foo': 'remote' })
+  assert.deepEqual(result.missingEntries, ['missing-plugin:foo'])
+  assert.deepEqual(result.values, { 'demo:enabled': 'true', 'demo:name': 'demo-name' })
+  assert.deepEqual(result.stale, ['removed'])
+  assert.equal(result.remoteStatus, 'ready')
+  assert.equal(calls, 1)
+  assert.doesNotMatch(JSON.stringify(reply.body), /remote-text-value|remote-secret|remote-credential-secret|local-secret|local-expression/)
+})
+
+test('WebDAV 读取失败或解密失败仍返回本机清单并说明原因，无快照则确认远端为空', async t => {
+  const fetcher = globalThis.fetch
+  let response = () => new Response(null, { status: 503 })
+  t.mock.method(globalThis, 'fetch', async (url: string | URL, options?: RequestInit) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetcher(url, options)
+    assert.equal(options?.method, 'GET')
+    return response()
+  })
+  const host = await harness({ url: remoteUrl, localOnly: ['demo:remoteOnly'] })
+  t.after(() => host.dispose())
+  for (const status of [503, 200, 404]) {
+    response = () => new Response(status === 200 ? 'invalid snapshot' : null, { status })
+    const reply = await host.post(listRequest)
+    assert.equal(reply.status, 200)
+    const result = reply.body as ScopeListResult
+    assert.deepEqual(result.entries, ['demo:enabled', 'demo:name'])
+    assert.deepEqual(result.stale, ['demo:remoteOnly'])
+    assert.equal(result.remoteStatus, status === 404 ? 'ready' : 'unavailable')
+    if (status !== 404) assert.ok(result.remoteError)
+    else assert.equal(result.remoteError, undefined)
+  }
+})
+
+test('两端凭据同名合并，独有凭据仍可选择，响应只带名称', () => {
+  const result = buildScopeList(new Map(), ['ref:LOCAL', 'ref:BOTH'], { status: 'ready', contents: { entries: new Map(),
+    credentials: { ...emptyCredentials(), refs: { BOTH: 'secret-one', REMOTE: 'secret-two' } } } },
+  new Set(), ['credentials:REMOTE'], value => value)
+  assert.deepEqual(result.entries, ['credentials:BOTH', 'credentials:LOCAL', 'credentials:REMOTE'])
+  assert.deepEqual(result.sources, { 'credentials:BOTH': 'both', 'credentials:LOCAL': 'local', 'credentials:REMOTE': 'remote' })
+  assert.deepEqual(result.stale, [])
+  assert.deepEqual(result.values, {})
+  assert.equal(result.localCredentialsAvailable, true)
+  assert.doesNotMatch(JSON.stringify(result), /secret-one|secret-two/)
+})
+
+test('本机独有凭据按同步范围上传，排除项留在本机', async t => {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'dsh-scope-credential-upload-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const filename = join(directory, 'credentials.yaml')
+  const local = 'version: 1\nrefs: {LOCAL_REF: fake-local, EXCLUDED: fake-excluded}\n'
+  await writeFile(filename, local, { mode: 0o600 })
+  let bytes: Buffer | undefined
+  let writes = 0
+  const fetcher = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (url: string | URL, options?: RequestInit) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetcher(url, options)
+    if (options?.method === 'GET') return bytes ? new Response(new Uint8Array(bytes), { status: 200, headers: { etag: '"v1"' } }) : new Response(null, { status: 404 })
+    assert.equal(options?.method, 'PUT')
+    bytes = Buffer.from(options!.body as Uint8Array)
+    writes++
+    return new Response(null, { status: 201 })
+  })
+  const host = await harness({ url: remoteUrl, localOnly: ['credentials:EXCLUDED'] }, filename)
+  t.after(() => host.dispose())
+  const list = (await host.post(listRequest)).body as ScopeListResult
+  assert.equal(list.localCredentialsAvailable, true)
+  assert.equal(list.sources['credentials:LOCAL_REF'], 'local')
+  const request = { direction: 'push', scope: 'settings' }
+  const preview = await host.post(request)
+  assert.equal(preview.status, 200, JSON.stringify(preview.body))
+  const result = preview.body as { summary: string; confirmation: string }
+  assert.match(result.summary, /凭据：新增 1 项/); assert.equal(writes, 0)
+  assert.equal((await host.post({ ...request, confirmation: result.confirmation })).status, 200)
+  assert.equal(writes, 1)
+  assert.deepEqual(decodeSnapshot(bytes!, key).credentials.refs, { LOCAL_REF: 'fake-local' })
+  assert.equal(await readFile(filename, 'utf8'), local)
 })

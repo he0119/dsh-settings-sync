@@ -180,14 +180,16 @@ export function assertSyncable(config: PatchConfig) {
   if (hasExpression(config)) throw new SyncError('配置里含 !!js 表达式，不能同步。')
 }
 
-/** 按路径裁剪配置树：`keep` 返回 false 的节点连同子树一起丢掉。 */
+/** 按叶子路径裁剪配置树；必须遍历对象，才能在排除的分组里保留更具体的放回规则。 */
 export function stripWhere(config: PatchConfig, keep: (path: string[]) => boolean): PatchConfig {
   function walk(value: PatchConfig, prefix: string[]): PatchConfig {
     const result: PatchConfig = {}
     for (const [key, child] of Object.entries(value)) {
       const path = [...prefix, key]
-      if (!keep(path)) continue
-      result[key] = isPlainObject(child) ? walk(child, path) : cloneValue(child)
+      if (isPlainObject(child)) {
+        const nested = walk(child, path)
+        if (Object.keys(nested).length) result[key] = nested
+      } else if (keep(path)) result[key] = cloneValue(child)
     }
     return result
   }

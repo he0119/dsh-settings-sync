@@ -31,6 +31,11 @@ test('paths, expressions and predicates can be stripped before sync', () => {
   assert.deepEqual(stripWhere(config, path => path.join('.') !== 'secret'), { sync: { machineId: 'here', url: 'http://x' }, script: { __jsExpr: 'process.cwd()' } })
 })
 
+test('leaf filtering visits included descendants even if the group is excluded', () => {
+  const config = { sync: { machineId: 'here', url: 'http://example.test' }, empty: {} }
+  assert.deepEqual(stripWhere(config, path => path.join('.') === 'sync.url'), { sync: { url: 'http://example.test' } })
+})
+
 test('setPath writes a leaf without touching siblings', () => {
   const next = setPath({ a: { b: 1 }, c: 2 }, ['a', 'd'], 3)
   assert.deepEqual(next, { a: { b: 1, d: 3 }, c: 2 })
