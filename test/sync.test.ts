@@ -4,7 +4,7 @@ import { MissingEntryError, SyncError } from '../src/error.ts'
 import { decodeSnapshot, encodeSnapshot } from '../src/snapshot.ts'
 import { createSync } from '../src/sync.ts'
 import type { PatchAccess } from '../src/sync.ts'
-import { stripPaths, stripWhere } from '../src/patch-view.ts'
+import { stripExpressions, stripPaths, stripWhere } from '../src/patch-view.ts'
 import type { PatchConfig } from '../src/patch-view.ts'
 import type { SnapshotTransport } from '../src/webdav.ts'
 import { snapshotUrl, syncDirectoryUrl, webdav } from '../src/webdav.ts'
@@ -106,7 +106,7 @@ test('manual upload and download previews list every changed key without exposin
   const names = Array.from({ length: 25 }, (_, index) => `key${String(index).padStart(2, '0')}`)
   const settings = Object.fromEntries(names.map(name => [name, `private-text-${name}`]))
   for (const direction of ['push', 'pull'] as const) {
-    const { access, written } = fixture({ demo: direction === 'push' ? settings : {} })
+    const { access, written } = fixture({ demo: direction === 'push' ? { ...settings, unchanged: true } : {} })
     const remote = transport(encodeSnapshot({ entries: new Map([['demo', direction === 'pull' ? settings : { unchanged: true }]]),
       credentials: { refs: {}, records: {} } }, key))
     const sync = createSync(access)
@@ -266,14 +266,216 @@ test('manual and automatic uploads keep remote keys excluded by this device', as
   verify(2)
 })
 
-test('manual preview reports no deletion for keys present only on the destination', async () => {
+test('manual preview includes deletions of keys present only on the destination', async () => {
   const { access } = fixture({ demo: { common: true, local: 1 } })
   const remote = transport(encodeSnapshot({ entries: new Map(['demo'].map(id => [id, { common: true, remote: 2 }])),
     credentials: { refs: {}, records: {} } }, key))
   const sync = createSync(access)
   const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport }
-  assert.deepEqual((await sync({ ...args, direction: 'push' })).changed, ['demo:local'])
-  assert.deepEqual((await sync({ ...args, direction: 'pull' })).changed, ['demo:remote'])
+  for (const direction of ['push', 'pull'] as const) {
+    const preview = await sync({ ...args, direction })
+    assert.deepEqual(preview.changed, ['demo:local', 'demo:remote'])
+    assert.match(preview.summary, /其中 1 项将被删除/)
+    assert.match(preview.summary, direction === 'push' ? /demo:remote（2 → 未设置）/ : /demo:local（1 → 未设置）/)
+  }
+  assert.equal(remote.state.writes, 0)
+})
+
+test('删除模型服务商后上传，另一台设备重启后下载会删除整个服务商', async () => {
+  const oldProvider = { apiKeyEnv: 'OLD_API_KEY', api: 'openai-completions', baseURL: 'https://old.test', models: [{ id: 'old-model' }] }
+  const keep = { apiKeyEnv: 'KEEP_API_KEY', api: 'openai-completions', baseURL: 'https://keep.test', models: [{ id: 'keep-model' }] }
+  const initial = { providers: { old: oldProvider, keep } }
+  const next = { providers: { keep } }
+  const id = 'llm-pi-ai'
+  const { access: source } = fixture({ [id]: next })
+  const target = fixture({ [id]: initial })
+  const credentials = { refs: { KEEP: 'fake-credential' }, records: {} }
+  const remote = transport(encodeSnapshot({ entries: new Map([[id, initial]]), credentials }, key))
+  const args = { url: 'https://dav.test/settings.bin', key, transport: remote.transport }
+  const deleted = ['api', 'apiKeyEnv', 'baseURL', 'models'].map(name => `${id}:providers.old.${name}`)
+  const upload = createSync(source)
+  const push = { ...args, access: source, direction: 'push' as const }
+  const preview = await upload(push)
+  assert.deepEqual(preview.changed, deleted)
+  assert.match(preview.summary, /其中 4 项将被删除/)
+  assert.doesNotMatch(preview.summary, /old\.test|old-model|OLD_API_KEY|fake-credential/)
+  assert.equal(remote.state.writes, 0)
+  assert.deepEqual((await upload({ ...push, confirmation: preview.confirmation })).applied, deleted)
+  const saved = decodeSnapshot(remote.state.bytes!, key)
+  assert.deepEqual(saved.entries.get(id), next)
+  assert.deepEqual(saved.credentials, credentials)
+
+  const download = createSync(target.access)
+  const pull = { ...args, access: target.access, direction: 'pull' as const }
+  const downloadPreview = await download(pull)
+  assert.deepEqual(downloadPreview.changed, deleted)
+  assert.deepEqual(target.files.get(id), initial)
+  assert.deepEqual(target.written, [])
+  // 远端变化后，旧删除确认值不能再写本机。
+  remote.state.bytes = encodeSnapshot({ entries: new Map([[id, initial]]), credentials }, key)
+  await assert.rejects(download({ ...pull, confirmation: downloadPreview.confirmation }), /请重新预览/)
+  assert.deepEqual(target.written, [])
+  remote.state.bytes = encodeSnapshot({ entries: new Map([[id, next]]), credentials }, key)
+  const freshPreview = await download(pull)
+  assert.deepEqual((await download({ ...pull, confirmation: freshPreview.confirmation })).applied, deleted)
+  assert.deepEqual(target.files.get(id), next)
+  assert.deepEqual((await download(pull)).changed, [])
+})
+
+test('清空最后一个配置键后保留远端空条目，未知条目和无快照不引起删除', async () => {
+  const source = fixture({ demo: {} })
+  const target = fixture({ demo: { providers: { only: { models: [] } } }, extra: { enabled: true } })
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', target.files.get('demo')!]]),
+    credentials: { refs: {}, records: {} } }, key))
+  const args = { url: 'https://dav.test/settings.bin', key, transport: remote.transport }
+  const upload = createSync(source.access)
+  const push = { ...args, direction: 'push' as const, access: source.access }
+  const preview = await upload(push)
+  assert.deepEqual(preview.changed, ['demo:providers.only.models'])
+  await upload({ ...push, confirmation: preview.confirmation })
+  assert.deepEqual([...decodeSnapshot(remote.state.bytes!, key).entries], [['demo', {}]])
+  // 后续其他条目上传时，空条目标记也不会丢掉。
+  source.files.set('other', { enabled: true })
+  const otherPreview = await upload(push)
+  await upload({ ...push, confirmation: otherPreview.confirmation })
+  assert.deepEqual(decodeSnapshot(remote.state.bytes!, key).entries.get('demo'), {})
+  const download = createSync(target.access)
+  const pull = { ...args, direction: 'pull' as const, access: target.access }
+  const downloadPreview = await download(pull)
+  assert.ok(downloadPreview.changed.includes('demo:providers.only.models'))
+  assert.match(downloadPreview.summary, /保持本机配置：extra/)
+  await download({ ...pull, confirmation: downloadPreview.confirmation })
+  assert.deepEqual(target.files.get('demo'), {})
+  assert.deepEqual(target.files.get('extra'), { enabled: true })
+  remote.state.bytes = undefined
+  const missingPreview = await download(pull)
+  assert.deepEqual(missingPreview.changed, [])
+  await download({ ...pull, confirmation: missingPreview.confirmation })
+  assert.deepEqual(target.files.get('extra'), { enabled: true })
+})
+
+test('删除不会清除仅本机、秘密路径和含表达式的子树', async () => {
+  const expression = { __jsExpr: 'local-expression' }
+  const raw = { providers: { old: { baseUrl: 'https://old.test' }, machine: { models: [] } },
+    secret: 'local-secret', computed: { field: expression, sibling: true }, normal: 1 }
+  const incoming = { providers: { machine: { models: ['remote'] } }, secret: 'remote-secret',
+    computed: { field: 'other', sibling: false }, normal: 1, oldRemote: true }
+  const filter = (value: PatchConfig) => stripPaths(stripExpressions(value), [['secret'], ['providers', 'machine']])
+  const retainRemote = (value: PatchConfig) => stripPaths(stripExpressions(value), [['secret']])
+  const { access, files } = fixture({ demo: raw })
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', incoming]]), credentials: { refs: {}, records: {} } }, key))
+  const sync = createSync(access)
+  const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, filter, retainRemote }
+  const pull = { ...args, direction: 'pull' as const }
+  const preview = await sync(pull)
+  assert.deepEqual(preview.changed, ['demo:oldRemote', 'demo:providers.old.baseUrl'])
+  assert.doesNotMatch(preview.summary, /local-secret|remote-secret|local-expression/)
+  await sync({ ...pull, confirmation: preview.confirmation })
+  assert.deepEqual(files.get('demo'), { ...raw, providers: { machine: { models: [] } }, oldRemote: true })
+  files.set('demo', { ...files.get('demo')!, oldRemote: false })
+  const push = { ...args, direction: 'push' as const }
+  const upload = await sync(push)
+  assert.deepEqual(upload.changed, ['demo:oldRemote'])
+  await sync({ ...push, confirmation: upload.confirmation })
+  assert.deepEqual(decodeSnapshot(remote.state.bytes!, key).entries.get('demo'),
+    { providers: incoming.providers, computed: incoming.computed, normal: 1, oldRemote: false })
+})
+
+test('对象和标量互换按先删后写处理，受保护子键不会被父键覆盖', async () => {
+  const { access, files, written } = fixture({ demo: { group: { remove: 1, protected: 2 }, shape: true } })
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', { group: false, shape: { new: 3 } }]]),
+    credentials: { refs: {}, records: {} } }, key))
+  const filter = (value: PatchConfig) => stripPaths(value, [['group', 'protected']])
+  const sync = createSync(access)
+  const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, filter, direction: 'pull' as const }
+  const preview = await sync(args)
+  assert.deepEqual(preview.changed, ['demo:shape', 'demo:shape.new'])
+  assert.deepEqual(written, [])
+  await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual(files.get('demo'), { group: { remove: 1, protected: 2 }, shape: { new: 3 } })
+  const push = { ...args, direction: 'push' as const }
+  files.set('demo', { ...files.get('demo')!, shape: false })
+  const upload = await sync(push)
+  assert.deepEqual(upload.changed, ['demo:shape', 'demo:shape.new'])
+  await sync({ ...push, confirmation: upload.confirmation })
+  assert.deepEqual(decodeSnapshot(remote.state.bytes!, key).entries.get('demo'), { group: false, shape: false })
+})
+
+test('自动同步双向传播删除，重复检查不会恢复已删除值', async () => {
+  const initial = { providers: { old: { models: ['old'] }, keep: { models: ['keep'] } } }
+  const next = { providers: { keep: { models: ['keep'] } } }
+  const source = fixture({ demo: initial })
+  const target = fixture({ demo: initial })
+  const credentials = { refs: {}, records: {} }
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', initial]]), credentials }, key))
+  const args = { url: 'https://dav.test/settings.bin', key, transport: remote.transport, direction: 'auto' as const }
+  const upload = createSync(source.access)
+  const download = createSync(target.access)
+  const push = { ...args, access: source.access }
+  const pull = { ...args, access: target.access }
+  await upload(push); await download(pull)
+  source.files.set('demo', next)
+  assert.match((await upload(push)).summary, /上传 1 项，下载 0 项/)
+  assert.deepEqual(decodeSnapshot(remote.state.bytes!, key).entries.get('demo'), next)
+  assert.match((await download(pull)).summary, /上传 0 项，下载 1 项/)
+  assert.deepEqual(target.files.get('demo'), next)
+  assert.match((await download(pull)).summary, /上传 0 项，下载 0 项。$/)
+  // 删除后重新添加同一个键，已知的「未设置」基准仍能判断哪一边添加。
+  target.files.set('demo', initial)
+  assert.match((await download(pull)).summary, /上传 1 项，下载 0 项/)
+  assert.match((await upload(push)).summary, /上传 0 项，下载 1 项/)
+  assert.deepEqual(source.files.get('demo'), initial)
+  // 删除与修改冲突时不自动覆盖。
+  source.files.set('demo', next)
+  remote.state.bytes = encodeSnapshot({ entries: new Map([['demo', { providers: { ...initial.providers, old: { models: ['changed'] } } }]]), credentials }, key)
+  assert.match((await upload(push)).summary, /需要手动确认：demo:providers.old.models/)
+  assert.deepEqual(source.files.get('demo'), next)
+})
+
+test('自动同步删除最后一个键时保留空条目，不把卸载插件当成本机删除', async () => {
+  const initial = { providers: { old: { models: [] } } }
+  const { access, files } = fixture({ demo: initial })
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', initial]]), credentials: { refs: {}, records: {} } }, key))
+  const sync = createSync(access)
+  const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, direction: 'auto' as const }
+  await sync(args)
+  files.delete('demo')
+  assert.match((await sync(args)).summary, /上传 0 项，下载 0 项/)
+  assert.equal(remote.state.writes, 0)
+  files.set('demo', {})
+  assert.match((await sync(args)).summary, /上传 1 项，下载 0 项/)
+  assert.deepEqual([...decodeSnapshot(remote.state.bytes!, key).entries], [['demo', {}]])
+})
+
+test('自动同步不因受保护的父键替换而删掉其他子键', async () => {
+  const initial = { group: { normal: 1, protected: 2 } }
+  const { access, files, written } = fixture({ demo: initial })
+  const credentials = { refs: {}, records: {} }
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', initial]]), credentials }, key))
+  const filter = (value: PatchConfig) => stripPaths(value, [['group', 'protected']])
+  const sync = createSync(access)
+  const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, filter, direction: 'auto' as const }
+  await sync(args)
+  remote.state.bytes = encodeSnapshot({ entries: new Map([['demo', { group: false }]]), credentials }, key)
+  assert.match((await sync(args)).summary, /上传 0 项，下载 0 项/)
+  assert.deepEqual(files.get('demo'), initial)
+  assert.deepEqual(written, [])
+})
+
+test('远端快照消失再重建时，自动同步不凭旧基准删除本机配置', async () => {
+  const initial = { providers: { old: { models: [] } } }
+  const { access, files, written } = fixture({ demo: initial })
+  const credentials = { refs: {}, records: {} }
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', initial]]), credentials }, key))
+  const sync = createSync(access)
+  const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, direction: 'auto' as const }
+  await sync(args)
+  remote.state.bytes = undefined
+  assert.match((await sync(args)).summary, /远端还没有配置快照/)
+  remote.state.bytes = encodeSnapshot({ entries: new Map([['demo', {}]]), credentials }, key)
+  assert.match((await sync(args)).summary, /需要手动确认：demo:providers.old.models/)
+  assert.deepEqual(files.get('demo'), initial)
+  assert.deepEqual(written, [])
 })
 
 test('a pull reports the entries it could not write', async () => {
