@@ -61,7 +61,7 @@ encryption key.
   locally and survives restarts. On first sync, when the target or scope changes, or when the baseline
   is unavailable, unknown differences still need manual confirmation.
 - With the plugin enabled, open **Plugins → Sync settings** in the web UI and find "Sync settings".
-  Click "Preview upload" or "Preview download", scroll through every configuration key that would
+  From "Sync now", choose "Preview upload" or "Preview download", then scroll through every configuration key that would
   be added, changed or deleted and the credential change counts in the dialog, then click "Confirm upload" or "Confirm download".
   "Cancel" discards the preview.
   If neither configuration nor credentials need to sync, the result is shown without confirmation.
@@ -146,7 +146,7 @@ how many, and you sync them by hand.
 
 Before a sync writes anything, it saves a local encrypted backup: the previous remote snapshot for
 uploads, or affected local configuration and credentials for downloads. A failed backup blocks its
-write. Use "Sync backups and recovery" in the plugin detail page to preview and confirm recovery;
+write. From "History & backups", choose "Backups and recovery" to preview and confirm recovery;
 recovery also backs up the current values. Later changes, excluded items, and changes that cannot
 be safely previewed prevent recovery. The first upload has no previous snapshot to restore;
 recovery does not delete the entire remote file. A first-created credentials file is restored to an
@@ -159,7 +159,7 @@ turning off automatic sync first.
 
 ### Sync history
 
-"Sync history" in the plugin detail page opens a dialog with separate tabs for local operations
+Choose "Sync history" from "History & backups" to open a dialog with separate tabs for local operations
 and uploads recorded in the encrypted remote snapshot. Expand a record to see details. Records include time, device name, direction, result, and
 configuration keys actually added, changed, or deleted. Credentials are represented by counts only.
 The device uses a locally stored random identifier and the hostname. Local and remote history for

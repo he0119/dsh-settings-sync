@@ -1,4 +1,5 @@
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import { Button, Input, Modal, StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ConflictChoice, ConflictDifference } from '../conflict-plan.ts'
 import { prefix } from './styles.ts'
@@ -6,6 +7,7 @@ import { prefix } from './styles.ts'
 export interface ConflictPanelProps {
   locale?: string
   contextIdentity?: string
+  renderTrigger?: (open: () => void, ref: RefObject<HTMLButtonElement | null>) => ReactNode
   /** 地址未保存、父面板忙碌等外部条件；请求期间由本组件另外禁用操作。 */
   disabled: boolean
   /** 同步取得父面板的互斥锁，取得失败时不发请求。 */
@@ -111,7 +113,7 @@ function rowPath(row: ConflictDifference) {
   return [row.id, ...row.path].join(' › ')
 }
 
-export function ConflictPanel({ locale = 'zh', disabled, begin, end, onComplete, contextIdentity }: ConflictPanelProps) {
+export function ConflictPanel({ locale = 'zh', disabled, begin, end, onComplete, contextIdentity, renderTrigger }: ConflictPanelProps) {
   const text = locale.toLowerCase().startsWith('zh') ? zh : en
   const [open, setOpen] = useState(false)
   const [rows, setRows] = useState<ConflictDifference[] | null>(null)
@@ -337,7 +339,7 @@ export function ConflictPanel({ locale = 'zh', disabled, begin, end, onComplete,
   }
 
   return h(Fragment, null,
-    h(Button, { ...actionButton, ref: openButton, disabled: controlsDisabled, 'aria-haspopup': 'dialog',
+    renderTrigger ? renderTrigger(openDialog, openButton) : h(Button, { ...actionButton, ref: openButton, disabled: controlsDisabled, 'aria-haspopup': 'dialog',
       onClick: openDialog }, text.open),
     h(Modal, { open, onClose: cancel, title: feedback?.result ? text.resultTitle : reviewing ? text.previewTitle : text.title,
       closeLabel: applying ? text.applyingHint : text.close,

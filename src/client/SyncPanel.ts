@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, InputHTMLAttributes } from 'react'
-import { Button, Input, Modal, StateDot, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconDownloadOutlineRegular, IconRefreshOutlineRegular, IconUploadOutlineRegular, Input, Modal, StateDot, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { CREDENTIAL_ENTRY } from '../sync-scope.ts'
 import { idSegments } from '../local-only.ts'
 import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './host.ts'
@@ -9,6 +9,7 @@ import type { RemoteStatus, ScopeSource, Translate } from './locales.ts'
 import { SelectionTree } from './SelectionTree.ts'
 import { ConflictPanel } from './ConflictPanel.ts'
 import { RecoveryPanel } from './RecoveryPanel.ts'
+import { ActionMenu } from './ActionMenu.ts'
 import type { TreeEntry } from './SelectionTree.ts'
 import { prefix, styles } from './styles.ts'
 
@@ -138,7 +139,6 @@ function SettingRow({ id, label, hint, state, input }: SettingRowProps) {
 export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials }: SyncPanelProps) {
   const [pending, setPending] = useState<Pending | null>(null)
   const [auxPending, setAuxPending] = useState(false)
-  const [auxVersion, setAuxVersion] = useState(0)
   const auxBusy = useRef(false)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [operation, setOperation] = useState<Direction | null>(null)
@@ -410,7 +410,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   function start(target: SyncTarget) {
     if (active.current || auxBusy.current || addressBusy || dirty || !address?.url ||
         configForm?.getSnapshot().revision !== snapshot?.revision) return
-    setAuxVersion(value => value + 1)
     setOperation(target.direction)
     void request({ scope: 'settings', direction: target.direction })
   }
@@ -457,8 +456,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const syncDisabled = !address?.url || dirty || Boolean(addressBusy || pending || auxPending)
   const auxProps = { locale: t('title') === '同步配置' ? 'zh' : 'en', disabled: syncDisabled, contextIdentity: `${connectionIdentity}:${credentialGeneration}`,
     begin: beginAux, end: endAux, onComplete: refreshAfterAux }
-  // 同步成功可能刷新宿主的配置版本；只有连接与规则确实变化时才重建辅助弹窗。
-  const auxKey = String(auxVersion)
   const actionButton = { type: 'button', variant: 'outline', size: 'sm' } as const
 
   function settingsActions() {
@@ -466,17 +463,24 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     const heading = `${prefix}-${scope}-actions`
     return h('section', { className: `${prefix}__group`, 'aria-labelledby': heading },
       h('h3', { id: heading }, t('operations')),
-      h('p', { className: `${prefix}__hint` }, t('introduction')),
       address?.auto && autoStatus && h('details', { className: `${prefix}__auto-status` },
         h('summary', null, t('autoStatus')), h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus)),
       h('div', { className: `${prefix}__actions` },
-        ...(['push', 'pull'] as const).map(direction => h(Button, { ...actionButton, key: direction, disabled: syncDisabled,
-          'aria-haspopup': 'dialog', onClick: event => { operationTrigger.current = event.currentTarget; start({ scope, direction }) },
-        }, t(direction))),
-        h(ConflictPanel, { key: auxKey, ...auxProps }),
+        h(ConflictPanel, { ...auxProps, renderTrigger: (open, ref) => h(ActionMenu, {
+          label: t('syncNow'), primary: true, disabled: syncDisabled, buttonRef: ref,
+          items: [
+            { id: 'push', label: t('push'), icon: h(IconUploadOutlineRegular, { size: 16 }) },
+            { id: 'pull', label: t('pull'), icon: h(IconDownloadOutlineRegular, { size: 16 }) },
+            { id: 'resolve', label: t('selectDirections'), icon: h(IconRefreshOutlineRegular, { size: 16 }) },
+          ],
+          onSelect: id => {
+            if (id === 'resolve') open()
+            else if (id === 'push' || id === 'pull') { operationTrigger.current = ref.current; start({ scope, direction: id }) }
+          },
+        }) }),
+        h(RecoveryPanel, { ...auxProps, showHistory: true }),
       ),
-      h('div', { className: `${prefix}__toolbar` },
-        h(RecoveryPanel, { key: `recovery-${auxKey}`, ...auxProps, showHistory: true })),
+      (!address?.url || dirty) && h('p', { className: `${prefix}__hint` }, t(!address?.url ? 'syncNeedsAddress' : 'dirtyAddress')),
       h(Modal, { open: operation !== null, onClose: cancel,
         title: t(operation === 'push' ? 'uploadTitle' : 'downloadTitle'), closeLabel: t('close'),
         className: `${prefix}__dialog ${prefix}__dialog-wide${pending?.phase === 'applying' ? ` ${prefix}__dialog-locked` : ''}`, contentClassName: `${prefix}__dialog-content`,
