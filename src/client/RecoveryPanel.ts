@@ -1,9 +1,10 @@
 import { createElement as h, Fragment, useEffect, useId, useRef, useState } from 'react'
-import { Button, Modal, SegmentedTabs, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconArchiveOutlineRegular, IconClockOutlineRegular, Modal, SegmentedTabs, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { historyKey, isObject, parseBackupList, parseHistoryList, parseRestoreResult, restoreChangeCount, restoreOutcome } from './recovery-model.ts'
 import type { Backup, BackupList, HistoryList, HistoryRecord, RestoreResult } from './recovery-model.ts'
 import { prefix } from './styles.ts'
+import { ActionMenu } from './ActionMenu.ts'
 
 export interface RecoveryPanelProps {
   showHistory?: boolean
@@ -16,6 +17,7 @@ export interface RecoveryPanelProps {
 }
 
 const zh = {
+  management: '历史与备份',
   history: '同步历史', localHistory: '本机', remoteHistory: '远端',
   historyHint: '仅记录配置键和凭据数量，时间按浏览器时区显示。',
   localEmpty: '本机暂无同步记录。', remoteEmpty: '暂无远端上传记录（旧版快照可能没有历史）。',
@@ -47,6 +49,7 @@ const zh = {
 } as const
 
 const en = {
+  management: 'History & backups',
   history: 'Sync history', localHistory: 'Local', remoteHistory: 'Remote',
   historyHint: 'Only configuration keys and credential counts are recorded. Times use your browser time zone.',
   localEmpty: 'No sync history on this device yet.', remoteEmpty: 'No remote upload history yet (older snapshots may lack history).',
@@ -151,6 +154,8 @@ export function RecoveryPanel({ locale, disabled, begin, end, onComplete, showHi
   const selectedId = useRef<string | undefined>(undefined)
   const stageHeading = useRef<HTMLDivElement>(null)
   const backupButton = useRef<HTMLButtonElement>(null)
+  const menuButton = useRef<HTMLButtonElement>(null)
+  const restoreFocus = useRef(false)
   const busy = disabled || pending !== undefined
   const applying = pending === 'apply'
   const lastContext = useRef(contextIdentity)
@@ -285,11 +290,18 @@ export function RecoveryPanel({ locale, disabled, begin, end, onComplete, showHi
   function closeDialog() {
     // 官方 Modal 的关闭按钮、遮罩及 Escape 都走同一回调。
     if (applying || active.current?.kind === 'apply') return
+    restoreFocus.current = Boolean(dialog)
     cancelRead()
     setDialog(undefined)
     setHistory(undefined); setHistoryError(undefined); setBackups(undefined); setBackupError(undefined); clearRestore()
     selectedId.current = undefined
   }
+  useEffect(() => {
+    if (!dialog && !busy && restoreFocus.current) {
+      restoreFocus.current = false
+      if (document.activeElement === document.body) menuButton.current?.focus()
+    }
+  }, [dialog, busy])
 
   function backToBackups() {
     if (applying || active.current?.kind === 'apply') return
@@ -388,10 +400,11 @@ export function RecoveryPanel({ locale, disabled, begin, end, onComplete, showHi
   }
 
   return h(Fragment, null,
-    h('div', { className: `${prefix}__actions` },
-      showHistory && h(Button, { ...button, 'aria-haspopup': 'dialog', disabled: busy, onClick: () => openDialog('history') }, words.history),
-      h(Button, { ...button, 'aria-haspopup': 'dialog', disabled: busy, onClick: () => openDialog('backups') }, words.backups),
-    ),
+    h(ActionMenu, { label: words.management, disabled: busy, buttonRef: menuButton,
+      items: [...showHistory ? [{ id: 'history', label: words.history, icon: h(IconClockOutlineRegular, { size: 16 }) }] : [],
+        { id: 'backups', label: words.backups, icon: h(IconArchiveOutlineRegular, { size: 16 }) }],
+      onSelect: id => { if (id === 'history' || id === 'backups') openDialog(id) },
+    }),
     h(Modal, { open: dialog === 'history', onClose: closeDialog, title: words.history, closeLabel: words.close,
       className: modalClass, contentClassName: `${prefix}__dialog-content`, footer: listFooter('history'),
     }, historyBody()),
