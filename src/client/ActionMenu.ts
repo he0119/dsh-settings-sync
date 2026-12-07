@@ -24,7 +24,7 @@ export function ActionMenu({ label, primary, disabled, buttonRef, items, onSelec
       buttonRef.current?.focus()
       onSelect(id)
     },
-    anchor: h(Button, { ref: buttonRef, variant: primary ? 'primary' : 'outline', disabled,
+    anchor: h(Button, { ref: buttonRef, size: 'sm', variant: primary ? 'primary' : 'outline', disabled,
       'aria-haspopup': 'menu', 'aria-expanded': open && !disabled, onClick: () => setOpen(value => !value),
     }, label, h(IconChevronDownOutlineRegular, { size: 14 })),
   })
