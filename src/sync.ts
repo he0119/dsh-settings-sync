@@ -345,6 +345,11 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       const credentialMark = credentialPlan ? [FILE_MARKER] : []
       const credentialText = credentialWorkOf(credentialPlan) ? [credentialPlan!.summary] : []
       const credentialWork = credentialWorkOf(credentialPlan)
+      if (!changes.length && !credentialWork) {
+        // 没有写入计划就不发确认值，网页直接展示结果。曾有改动的旧确认值也不能继续使用。
+        if (confirmation) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
+        return { summary: ['没有需要同步的内容。', keptText].filter(Boolean).join('\n'), changed: [], applied: [] }
+      }
       if (!confirmation) {
         const action = direction === 'push' ? '上传到远端' : '从远端写到本机'
         const removed = changes.filter(change => change.after === undefined).length

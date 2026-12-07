@@ -61,6 +61,7 @@ encryption key.
   Click "Preview upload" or "Preview download", scroll through every configuration key that would
   be added, changed or deleted and the credential change counts, then click "Confirm upload" or "Confirm download".
   "Cancel" discards the preview.
+  If neither configuration nor credentials need to sync, the result is shown without confirmation.
 ## What gets synced
 
 Sync scope lists the syncable entries, keys and credentials from this device's patch file, local

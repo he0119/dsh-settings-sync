@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
 import { SyncError } from '../src/error.ts'
+import { encodeSnapshot, emptyCredentials } from '../src/snapshot.ts'
 import type { ManualSyncInput, SyncChannel } from '../src/sync.ts'
 import { createSync } from '../src/sync.ts'
 import type { SyncRoute } from '../src/web.ts'
@@ -97,4 +98,52 @@ test('web preview requires an authenticated route and only a fresh web confirmat
   assert.ok(applied && typeof applied === 'object' && 'applied' in applied)
   assert.deepEqual(applied.applied, ['example:enabled'])
   assert.equal(writes, 1)
+})
+
+test('网页同步接口只有确实存在改动时才发确认值', async t => {
+  const key = Buffer.alloc(32, 7)
+  const access = {
+    read: () => new Map([['example', { enabled: true }]]),
+    write: async () => assert.fail('预览不能写配置'),
+  }
+  const bytes = encodeSnapshot({ entries: access.read(), credentials: emptyCredentials() }, key)
+  const sync = createSync(access)
+  let credentialEdited = false
+  let route: SyncRoute | undefined
+  const release = registerSyncRoute({ register(value) { route = value; return () => {} } }, (input, signal, channel) => sync({
+    ...input, signal, channel, key, url: 'https://example.test/snapshot.bin', access,
+    transport: { read: async () => ({ bytes, etag: null }), write: async () => assert.fail('预览不能上传') },
+    credentials: async ({ dryRun }) => {
+      assert.equal(dryRun, true)
+      return { summary: credentialEdited ? '凭据：新增 1 项。' : '凭据：新增 0 项。', edited: credentialEdited, saved: emptyCredentials() }
+    },
+  }))
+  assert.ok(route)
+  const server = createServer((request, response) => void route!.handler(request, response))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise<void>((resolve, reject) => {
+    release()
+    server.close(error => error ? reject(error) : resolve())
+    server.closeAllConnections()
+  }))
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  for (const direction of ['push', 'pull']) {
+    const post = async () => {
+      const response = await fetch(`http://127.0.0.1:${address.port}${route!.path}`, { method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-dsh-settings-sync': '1', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({ direction, scope: 'settings' }) })
+      assert.equal(response.status, 200)
+      return response.json()
+    }
+    credentialEdited = false
+    assert.deepEqual(await post(), { summary: '没有需要同步的内容。', changed: [], applied: [] })
+    credentialEdited = true
+    const preview = await post()
+    assert.ok(preview && typeof preview === 'object' && 'confirmation' in preview && 'changed' in preview && 'applied' in preview)
+    assert.ok(typeof preview.confirmation === 'string')
+    assert.match(preview.confirmation, /^[a-f0-9]{64}$/)
+    assert.deepEqual(preview.changed, ['凭据文件'])
+    assert.deepEqual(preview.applied, [])
+  }
 })
