@@ -7,13 +7,17 @@ import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentia
 import Schema from '@deepseek-ai/schemastery'
 import { dirname, isAbsolute, join } from 'node:path'
 import { createFileBaselineStore } from './baseline-store.ts'
+import { createBackupStore } from './backup-store.ts'
+import type { BackupInput, BackupList } from './backup-store.ts'
+import { createRestore } from './restore.ts'
+import type { RestoreResult } from './restore.ts'
 import { MissingEntryError, SyncError } from './error.ts'
 import { createCredentialSync, credentialNames, readCredentialSource } from './credential-sync.ts'
 import { isPrefix, localOnlyState, nodeId, parseRule } from './local-only.ts'
-import { stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
+import { deepEqual, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
 import type { PatchConfig } from './patch-view.ts'
 import { registerSyncRoute } from './web.ts'
-import type { ResolveRequest } from './web.ts'
+import type { ResolveRequest, RestoreRequest } from './web.ts'
 import type { ConflictDifference } from './conflict-plan.ts'
 import { decodeSnapshot, emptyCredentials, encryptionKey } from './snapshot.ts'
 import type { SnapshotCredentials } from './snapshot.ts'
@@ -27,6 +31,7 @@ import type { RemoteScope, ScopeListResult } from './scope-list.ts'
 export const inject = ['settings', 'configEditor']
 
 type ProfileRow = ReturnType<Context['configEditor']['entries']>[number]
+type RestoreInput = { direction: 'restore'; confirmation?: string; action?: 'list'; backupId?: string }
 
 export const Config = Schema.object({
   sync: Schema.object({
@@ -58,10 +63,14 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
         }
         return entries
       },
-      async write(id, next) {
+      async write(id, next, expected) {
         const row = ctx.configEditor.entries().find(candidate => candidate.options.id === id)
-        if (row === undefined) throw new MissingEntryError(`本机没有条目「${id}」，这条配置已跳过。`)
-        await ctx.configEditor.editRow(row, () => next as Record<string, unknown>)
+        if (row === undefined || expected === undefined) throw new MissingEntryError(`本机没有条目「${id}」，这条配置已跳过。`)
+        await ctx.configEditor.editRow(row, () => {
+          // 在宿主的 profile 写锁内核对实际补丁，而不是会包含继承值的生效配置。
+          if (!deepEqual(patchAccess().read().get(id), expected)) throw new SyncError('本机配置已变化。请重新预览。')
+          return next as Record<string, unknown>
+        })
       },
     }
   }
@@ -107,6 +116,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   const stateRoot = typeof documentPath === 'string' && isAbsolute(documentPath)
     ? join(dirname(documentPath), '.settings-sync-state') : undefined
   const sync = createSync(patchAccess(), busy, stateRoot === undefined ? undefined : createFileBaselineStore(join(stateRoot, 'baseline')))
+  const backupStore = stateRoot === undefined ? undefined : createBackupStore(join(stateRoot, 'backups'))
+  const restore = createRestore(busy)
   const syncCredentials = createCredentialSync()
   const unload = new AbortController()
   let autoStatus: { target: string; summary: string } | undefined
@@ -117,13 +128,15 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     `凭据：新增 ${added} 项，覆盖同名凭据 ${replaced} 项。`
   function runSync(input: ManualSyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<ManualSyncResult>
   function runSync(input: ResolveSyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<ManualSyncResult | { differences: ConflictDifference[] }>
+  function runSync(input: RestoreInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<RestoreResult | BackupList>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly: true): Promise<ScopeListResult>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<{ summary: string }>
-  async function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false)
-    : Promise<ManualSyncResult | { summary: string } | ScopeListResult | { differences: ConflictDifference[] }> {
+  async function runSync(input: SyncInput | RestoreInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false)
+    : Promise<ManualSyncResult | { summary: string } | ScopeListResult | { differences: ConflictDifference[] } | RestoreResult | BackupList> {
     const { direction, confirmation } = input
     const { url: configuredUrl, username: configuredUsername, passwordRef, keyEnv, localOnly } = config.sync
     const ref = passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
+    const configuredKeyRef = keyEnv.get()
     const username = configuredUsername.get()
     const signal = AbortSignal.any([callerSignal, unload.signal, AbortSignal.timeout(listOnly ? 5_000 : 30_000)])
     // 凭据文件只在能确认是本机凭据存储时才有意义；本地那一段远端部分来自同一份加密快照。
@@ -146,10 +159,10 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       if (JSON.stringify(secretIdentity(secretsByNamespace())) !== JSON.stringify(baselineFilterIdentity)) {
         throw new SyncError('受保护的配置范围已变化。请重新预览。')
       }
-      if (direction === 'auto' && (!config.sync.auto.get() || configuredUrl.get() !== destination ||
-          configuredUsername.get() !== username ||
-          (passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD') !== ref)) {
-        throw new SyncError('同步设置已更改，本轮自动同步已停止。')
+      if ((direction === 'auto' && !config.sync.auto.get()) || configuredUrl.get() !== destination ||
+          configuredUsername.get() !== username || keyEnv.get() !== configuredKeyRef ||
+          (passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD') !== ref) {
+        throw new SyncError('同步设置已更改，请重新预览。')
       }
     }
     const credentials = async () => {
@@ -158,7 +171,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
         if (username) {
           password = await resolveCredentialRef(ctx, credentialRef(ref))
         }
-        const secret = await resolveCredentialRef(ctx, credentialRef(keyEnv.get()))
+        const secret = await resolveCredentialRef(ctx, credentialRef(configuredKeyRef))
         return { password, secret }
       } catch {
         throw new SyncError('读取同步凭据失败。请检查 passwordRef、keyEnv 及 DSH 凭据设置。')
@@ -202,11 +215,24 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       return buildScopeList(local, localNames, remote, installed, rules, (value, id) => visibleConfig(value, id, secrets))
     }
     const { url, directory, password, key } = await connection()
+    const transport = webdav(url, { username, password, signal, directory })
+    const backupScope = JSON.stringify([url.href, username])
+    const saveBackup = backupStore ? async (input: BackupInput) => { await backupStore.save(key, backupScope, input) } : undefined
+    if (direction === 'restore') {
+      if (!backupStore) throw new SyncError('本机备份存储不可用。')
+      if (input.action === 'list') return backupStore.list(key, backupScope)
+      if (!input.backupId) throw new SyncError('请选择要恢复的备份。')
+      const state = localOnlyState(localOnly.get())
+      return restore({ backupId: input.backupId, confirmation, key, scope: backupScope, store: backupStore,
+        access: patchAccess(), transport, filter: makeFilter(secrets), isProtected: makeProtection(secrets, localOnly.get()),
+        credentialInScope: name => credentialInScope(state, name), credentialFilename: credentialStore,
+        signal, checkActive, beforeWrite: sync.invalidateBaseline })
+    }
     if (direction === 'resolve') {
-      return sync({ ...input, direction, url: url.href, username, transport: webdav(url, { username, password, signal, directory }),
+      return sync({ ...input, direction, url: url.href, username, transport,
         key, access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(secrets), baselineFilterIdentity,
         isProtected: makeProtection(secrets, localOnly.get()), retainRemote: (value, id) => visibleConfig(value, id, secrets),
-        signal, channel, checkActive })
+        signal, channel, checkActive, backup: saveBackup })
     }
     /** 这会儿在同步范围里的凭据名字；统一同步只搬这些。 */
     const scopedNames = (saved: SnapshotCredentials) => {
@@ -226,20 +252,27 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     const manual = input.direction !== 'auto'
     return sync({
       direction, confirmation, url: url.href, username,
-      transport: webdav(url, { username, password, signal, directory }), key,
+      transport, key,
       access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(secrets), baselineFilterIdentity,
       retainRemote: (value, id) => visibleConfig(value, id, secrets),
-      signal, channel, checkActive,
+      signal, channel, checkActive, backup: saveBackup,
       ...manual && credentialStore
-        ? { credentials: async ({ direction: runDirection, signal: runSignal, dryRun }: { direction: 'push' | 'pull'; signal?: AbortSignal; dryRun: boolean }) => {
-          const saved = await remoteCredentials()
+        ? { credentials: async ({ direction: runDirection, signal: runSignal, dryRun, saved, expectedRevision }) => {
           const names = await readSource(runDirection, saved)
           const state = localOnlyState(localOnly.get())
           const inScope = names.filter(name => credentialInScope(state, name))
-          if (!inScope.length) return null
+          if (!inScope.length) {
+            if (expectedRevision !== undefined) throw new SyncError('本机凭据或同步范围已变化。请重新预览。')
+            return null
+          }
           const outcome = await syncCredentials({ direction: runDirection, filename: credentialStore,
-            saved, selection: inScope, describe: countsText, signal: runSignal ?? signal, dryRun })
-          return { summary: outcome.summary, edited: outcome.edited, saved: outcome.saved }
+            saved, selection: inScope, describe: countsText, signal: runSignal ?? signal, dryRun, expectedRevision,
+            beforeWrite: saveBackup && (async change => {
+              checkActive()
+              await saveBackup({ direction: 'pull', target: 'local-credentials', ...change })
+              checkActive()
+            }) })
+          return { summary: outcome.summary, edited: outcome.edited, saved: outcome.saved, revision: outcome.revision, counts: outcome.counts }
         } }
         : {},
       ...manual || !credentialStore
@@ -261,7 +294,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       return autoStatus?.target === autoTarget() ? autoStatus.summary : '等待第一次自动检查。'
     }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true),
      signal => runSync({ direction: 'push', scope: 'settings' }, signal, 'web', true),
-     (input: ResolveRequest, signal) => runSync({ direction: 'resolve', ...input }, signal, 'web')), 'settings sync web route')
+      (input: ResolveRequest, signal) => runSync({ direction: 'resolve', ...input }, signal, 'web'),
+      (input: RestoreRequest, signal) => runSync({ direction: 'restore', ...input }, signal, 'web')), 'settings sync web route')
   })
   ctx.effect(() => {
     const timer = setInterval(async () => {

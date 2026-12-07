@@ -11,11 +11,12 @@ import { baselineDigest, baselineScope, decodeBaseline, EMPTY_BASELINE, encodeBa
 import type { Baseline, BaselineEntry, BaselineStore, BaselineValue } from './baseline-store.ts'
 import { createConflictPlan } from './conflict-plan.ts'
 import type { ConflictChoice, ConflictDifference } from './conflict-plan.ts'
+import type { BackupInput } from './backup-store.ts'
 
 /** 本机补丁文件的读写入口：读回每条目当前 config，按条目写回合并后的 config。 */
 export interface PatchAccess {
   read(): Map<string, PatchConfig>
-  write(id: string, config: PatchConfig): Promise<void>
+  write(id: string, config: PatchConfig, expected?: PatchConfig): Promise<void>
 }
 
 export interface ManualSyncInput {
@@ -66,8 +67,9 @@ export interface SyncOptions {
   signal?: AbortSignal
   channel?: SyncChannel
   checkActive?: () => void
+  backup?: (input: BackupInput) => Promise<void>
   /** 凭据那一半：给了就一起进预览和确认，凭据和配置写进同一份加密快照；自动同步不传。 */
-  credentials?: (input: { direction: 'push' | 'pull'; signal?: AbortSignal; dryRun: boolean }) => Promise<CredentialPlan | null>
+  credentials?: (input: { direction: 'push' | 'pull'; signal?: AbortSignal; dryRun: boolean; saved: SnapshotCredentials; expectedRevision?: string }) => Promise<CredentialPlan | null>
   /** 自动同步只用来提示还有凭据没处理，不出内容。 */
   pendingCredentials?: () => Promise<string[]>
 }
@@ -79,6 +81,8 @@ export interface CredentialPlan {
   edited: boolean
   /** 远端快照里的凭据。 */
   saved: SnapshotCredentials
+  revision?: string
+  counts?: { added: number; replaced: number }
 }
 
 interface EntryChange {
@@ -268,15 +272,23 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
 
   async function applyPull(changes: readonly EntryChange[], rawLocal: ReadonlyMap<string, PatchConfig>,
     onApplied: (id: string, next: PatchConfig) => Promise<void>,
+    beforeWrite: (updated: ReadonlyMap<string, PatchConfig>, changes: readonly EntryChange[]) => Promise<void>,
     signal?: AbortSignal, checkActive?: () => void): Promise<PullOutcome> {
     const applied: string[] = []
     const skipped: string[] = []
     const updated = applyChanges(rawLocal, changes)
+    try { await beforeWrite(updated, changes) } catch (error) {
+      return { applied, skipped, failure: { id: '本机备份', reason: error instanceof SyncError ? error.message : undefined } }
+    }
     for (const [id, next] of [...updated].sort(([left], [right]) => left < right ? -1 : 1)) {
       signal?.throwIfAborted()
       checkActive?.()
       try {
-        await access.write(id, next)
+        const expected = rawLocal.get(id)
+        if (expected !== undefined && !deepEqual(access.read().get(id), expected)) throw new SyncError('本机配置已变化。请重新预览。')
+        checkActive?.()
+        signal?.throwIfAborted()
+        await access.write(id, next, rawLocal.get(id))
       } catch (error) {
         // 本机没有这个条目（目标设备没装对应插件）：跳过它，后面的条目照常写。
         if (error instanceof MissingEntryError) {
@@ -297,10 +309,11 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
   async function autoSync(rawLocal: ReadonlyMap<string, PatchConfig>,
     local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>,
     retained: ReadonlyMap<string, PatchConfig>, excluded: readonly EntryPath[],
-    transport: SnapshotTransport, snapshot: RemoteSnapshot | null, key: SnapshotKey,
+    commitRemote: (next: Map<string, PatchConfig>, changes: readonly EntryChange[], credentials: SnapshotCredentials) => Promise<void>,
     baseline: Baseline, digest: Digest, rawRemote: ReadonlyMap<string, PatchConfig>,
     prepare: (changes: readonly EntryChange[]) => Promise<void>,
     onPull: (id: string, next: PatchConfig) => Promise<void>, onPush: (next: Map<string, PatchConfig>) => Promise<void>,
+    beforeLocal: (updated: ReadonlyMap<string, PatchConfig>, changes: readonly EntryChange[]) => Promise<void>,
     signal?: AbortSignal, checkActive?: () => void, credentials: SnapshotCredentials = emptyCredentials()): Promise<AutoSyncResult> {
     let push: EntryChange[] = []
     let pull: EntryChange[] = []
@@ -337,7 +350,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
     pull = pull.filter(change => eligible.has(change))
     await prepare([...push, ...pull])
     if (pull.length) {
-      const { skipped, failure } = await applyPull(pull, rawLocal, onPull, signal, checkActive)
+      const { skipped, failure } = await applyPull(pull, rawLocal, onPull, beforeLocal, signal, checkActive)
       if (failure) {
         throw new SyncError(`自动下载在「${failure.id}」处中断。${failure.reason ?? '请检查本机配置。'}`)
       }
@@ -350,7 +363,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       checkActive?.()
       const merged = mergeChanges(retained, push)
       // 自动同步只搬配置，快照里的凭据原样带过去。
-      await transport.write(encodeSnapshot({ entries: merged, credentials }, key), snapshot)
+      await commitRemote(merged, push, credentials)
       await onPush(merged)
     }
     const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${conflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
@@ -425,6 +438,31 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         observe()
         await persist()
       }
+      const beforeLocal = async (updated: ReadonlyMap<string, PatchConfig>, changes: readonly EntryChange[]) => {
+        const latest = access.read()
+        const entries = [...updated].flatMap(([id, next]) => {
+          const before = rawLocal.get(id)
+          if (before === undefined) return [] // 未安装的条目由 access.write 报告跳过。
+          if (!deepEqual(latest.get(id), before)) throw new SyncError('本机配置已变化。请重新预览。')
+          return [{ id, before: filter(before, id), after: filter(next, id) }]
+        })
+        if (entries.length) await options.backup?.({ direction, target: 'local-config',
+          changed: changes.filter(change => rawLocal.has(change.id)).length, entries })
+      }
+      const commitRemote = async (next: Map<string, PatchConfig>, changes: readonly EntryChange[], saved: SnapshotCredentials, credentialCount = 0) => {
+        const before = remote?.bytes ?? null
+        requireFileVersion(remote)
+        const bytes = encodeSnapshot({ entries: next, credentials: saved }, key)
+        await options.backup?.({ direction, target: 'remote', changed: changes.length + credentialCount,
+          before, after: bytes })
+        signal?.throwIfAborted()
+        checkActive?.()
+        const latest = access.read()
+        if (changes.some(change => !deepEqual(latest.get(change.id), currentLocal.get(change.id)))) {
+          throw new SyncError('本机配置已变化。请重新预览。')
+        }
+        await transport.write(bytes, remote)
+      }
       if (direction === 'resolve') {
         const { push, pull } = conflictPlan!.resolve(options.choices)
         const changes = [...pull, ...push]
@@ -445,7 +483,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         await prepare(changes)
         const applied: string[] = []
         if (pull.length) {
-          const outcome = await applyPull(pull, rawLocal, onPull, signal, checkActive)
+          const outcome = await applyPull(pull, rawLocal, onPull, beforeLocal, signal, checkActive)
           applied.push(...outcome.applied)
           if (outcome.failure || outcome.skipped.length) {
             return { changed: names, applied, summary: `逐项同步下载未完成，未执行上传。已应用 ${applied.length} 项。${outcome.failure?.reason ?? '请重新读取差异。'}${warning}` }
@@ -456,7 +494,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
             signal?.throwIfAborted()
             checkActive?.()
             const merged = mergeChanges(retained, push)
-            await transport.write(encodeSnapshot({ entries: merged, credentials: savedCredentials }, key), remote)
+            await commitRemote(merged, push, savedCredentials)
             applied.push(...push.map(changeId))
             await onPush(merged)
           } catch (error) {
@@ -468,8 +506,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       if (direction === 'auto') {
         if (!remote) return { summary: warning + '远端还没有配置快照。请先在一台设备上传。', changed: [], applied: [] }
         observe()
-        const result = await autoSync(rawLocal, local, saved, retained, excluded, transport, remote, key,
-          baseline, digest, rawRemote, prepare, onPull, onPush, signal, checkActive, savedCredentials)
+        const result = await autoSync(rawLocal, local, saved, retained, excluded, commitRemote,
+          baseline, digest, rawRemote, prepare, onPull, onPush, beforeLocal, signal, checkActive, savedCredentials)
         const pending = pendingCredentials === undefined ? [] : await pendingCredentials()
         const note = pending.length
           ? `另有 ${pending.length} 项凭据有变化，凭据只随手动同步搬运，请在同步范围里处理。`
@@ -488,10 +526,11 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       // 先在 dryRun 里算一遍凭据计划：它只读不写，写文件等到确认之后。
       const credentialPlan = credentials === undefined
         ? null
-        : await credentials({ direction, signal, dryRun: true })
+        : await credentials({ direction, signal, dryRun: true, saved: savedCredentials })
       const credentialMark = credentialPlan ? [FILE_MARKER] : []
       const credentialText = credentialWorkOf(credentialPlan) ? [credentialPlan!.summary] : []
       const credentialWork = credentialWorkOf(credentialPlan)
+      const credentialConfirmation = credentialWork ? JSON.stringify([credentialText, credentialPlan?.revision ?? null]) : ''
       if (!confirmation) {
         const action = direction === 'push' ? '上传到远端' : '从远端写到本机'
         const removed = changes.filter(change => change.after === undefined).length
@@ -505,10 +544,10 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           summary: parts.filter(Boolean).join('\n'),
           changed: [...names, ...credentialWork ? credentialMark : []],
           applied: [],
-          confirmation: combinedConfirmation(token, credentialWork ? credentialText.join('\n') : ''),
+          confirmation: combinedConfirmation(token, credentialConfirmation),
         }
       }
-      const expected = combinedConfirmation(token, credentialWork ? credentialText.join('\n') : '')
+      const expected = combinedConfirmation(token, credentialConfirmation)
       if (confirmation !== expected) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
       checkActive?.()
       observe()
@@ -516,7 +555,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       signal?.throwIfAborted()
       checkActive?.()
       // 确认之后才真的动手：下载方向在这里写本机凭据文件，上传方向下面统一写快照。
-      const appliedPlan = credentials === undefined ? null : await credentials({ direction, signal, dryRun: false })
+      const appliedPlan = credentials === undefined || !credentialWork ? null : await credentials({ direction, signal, dryRun: false,
+        saved: savedCredentials, expectedRevision: credentialPlan?.revision })
       if (direction === 'push') {
         requireFileVersion(remote)
         const merged = mergeChanges(retained, changes)
@@ -524,7 +564,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         if (changes.length || credentialWorkOf(appliedPlan)) {
           signal?.throwIfAborted()
           checkActive?.()
-          await transport.write(encodeSnapshot({ entries: merged, credentials: appliedPlan?.saved ?? savedCredentials }, key), remote)
+          await commitRemote(merged, changes, appliedPlan?.saved ?? savedCredentials,
+            appliedPlan?.counts ? appliedPlan.counts.added + appliedPlan.counts.replaced : Number(credentialWork))
           await onPush(merged)
         }
         return withCredentials({
@@ -536,7 +577,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark }
         : null
       if (changes.length) {
-        const { applied, skipped, failure } = await applyPull(changes, rawLocal, onPull, signal, checkActive)
+        const { applied, skipped, failure } = await applyPull(changes, rawLocal, onPull, beforeLocal, signal, checkActive)
         const skippedText = skipped.length
           ? `本机没有 ${skipped.length} 个条目，已跳过：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? ' 等' : ''}。`
           : ''
