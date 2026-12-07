@@ -5,6 +5,8 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
 import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentials-local'
 import Schema from '@deepseek-ai/schemastery'
+import { dirname, isAbsolute, join } from 'node:path'
+import { createFileBaselineStore } from './baseline-store.ts'
 import { MissingEntryError, SyncError } from './error.ts'
 import { createCredentialSync, credentialNames, readCredentialSource } from './credential-sync.ts'
 import { localOnlyState, nodeId } from './local-only.ts'
@@ -70,6 +72,11 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     return secrets
   }
 
+  function secretIdentity(secrets: Map<string, string[][]>) {
+    return [...secrets].map(([id, paths]) => [id, paths.map(path => JSON.stringify(path)).sort()]).sort(([left], [right]) =>
+      String(left).localeCompare(String(right)))
+  }
+
   /** 清单与同步共同的裁剪：去掉 !!js 表达式和设置接口标成秘密的字段。 */
   function visibleConfig(value: PatchConfig, id: string, secrets: Map<string, string[][]>) {
     if (id === OWN_ENTRY) return {}
@@ -77,16 +84,18 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   }
 
   /** 同步时再叠上仅本机规则。 */
-  function makeFilter() {
+  function makeFilter(secrets = secretsByNamespace()) {
     const state = localOnlyState(config.sync.localOnly.get())
-    const secrets = secretsByNamespace()
     return (value: PatchConfig, id: string) =>
       stripWhere(visibleConfig(value, id, secrets), path => !state.isLocalOnly(nodeId([id, ...path])))
   }
 
   // 整轮手动同步由外层配置同步锁保护；凭据在锁内运行，不能再次获取同一把锁。
   const busy = { current: false }
-  const sync = createSync(patchAccess(), busy)
+  const documentPath = ctx.configEditor.documentPath
+  const stateRoot = typeof documentPath === 'string' && isAbsolute(documentPath)
+    ? join(dirname(documentPath), '.settings-sync-state') : undefined
+  const sync = createSync(patchAccess(), busy, stateRoot === undefined ? undefined : createFileBaselineStore(join(stateRoot, 'baseline')))
   const syncCredentials = createCredentialSync()
   const unload = new AbortController()
   let autoStatus: { target: string; summary: string } | undefined
@@ -116,9 +125,14 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     }
     const destination = configuredUrl.get()
     const selection = JSON.stringify([localOnly.get()])
+    const secrets = secretsByNamespace()
+    const baselineFilterIdentity = secretIdentity(secrets)
     const checkActive = () => {
       if (JSON.stringify([config.sync.localOnly.get()]) !== selection) {
         throw new SyncError('同步范围已变化。请重新预览。')
+      }
+      if (JSON.stringify(secretIdentity(secretsByNamespace())) !== JSON.stringify(baselineFilterIdentity)) {
+        throw new SyncError('受保护的配置范围已变化。请重新预览。')
       }
       if (direction === 'auto' && (!config.sync.auto.get() || configuredUrl.get() !== destination ||
           configuredUsername.get() !== username ||
@@ -192,11 +206,10 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     }
     // 手动同步把凭据一起带上，写进同一份加密快照；自动同步只碰配置，凭据只提示有几项有变化。
     const manual = input.direction !== 'auto'
-    const secrets = secretsByNamespace()
     return sync({
       direction, confirmation, url: url.href, username,
       transport: webdav(url, { username, password, signal, directory }), key,
-      access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(),
+      access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(secrets), baselineFilterIdentity,
       retainRemote: (value, id) => visibleConfig(value, id, secrets),
       signal, channel, checkActive,
       ...manual && credentialStore
