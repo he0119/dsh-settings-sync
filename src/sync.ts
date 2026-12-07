@@ -279,7 +279,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         if (change.id !== id) continue
         applied.push(changeId(change))
       }
-      await onApplied(id, next)
+      try { await onApplied(id, next) } catch (error) {
+        return { applied, skipped, failure: { id, reason: error instanceof SyncError ? error.message : '保存同步基准失败。' } }
+      }
     }
     return { applied, skipped }
   }
@@ -484,7 +486,10 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           signal?.throwIfAborted()
           checkActive?.()
           await transport.write(encodeSnapshot({ entries: merged, credentials: appliedPlan?.saved ?? savedCredentials }, key), remote)
-          await onPush(merged)
+          try { await onPush(merged) } catch (error) {
+            return withCredentials({ summary: `已上传 ${names.length} 项配置。${error instanceof SyncError ? error.message : '保存同步基准失败。'}`,
+              changed: names, applied: names }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null)
+          }
         }
         return withCredentials({
           summary: (changes.length ? `已上传 ${names.length} 项配置。` : '没有需要同步的配置。') + warning,
