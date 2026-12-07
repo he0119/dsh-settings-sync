@@ -62,15 +62,17 @@ encryption key.
   is unavailable, unknown differences still need manual confirmation.
 - With the plugin enabled, open **Plugins → Sync settings** in the web UI and find "Sync settings".
   Click "Preview upload" or "Preview download", scroll through every configuration key that would
-  be added, changed or deleted and the credential change counts, then click "Confirm upload" or "Confirm download".
+  be added, changed or deleted and the credential change counts in the dialog, then click "Confirm upload" or "Confirm download".
   "Cancel" discards the preview.
   If neither configuration nor credentials need to sync, the result is shown without confirmation.
 - Select "Sync selected differences" to keep the local or remote value for each configuration
-  difference, or leave it alone. Preview and confirm to upload and download selected keys in the
+  difference, or leave it alone. Searching by configuration path retains existing choices.
+  Preview and confirm to upload and download selected keys in the
   same operation. Credentials still use manual upload or download.
 ## What gets synced
 
-Sync scope lists the syncable entries, keys and credentials from this device's patch file, local
+Open "Edit scope" to choose items in a dialog. After choosing, use Save settings on the detail page;
+canceling the dialog leaves previous choices unchanged. Sync scope lists the syncable entries, keys and credentials from this device's patch file, local
 credentials and the remote snapshot, expanded by entry and key. It shows whether each item exists
 locally, remotely or on both sides. If the remote list could not be read, local items are not marked
 as local-only in origin; if the local credential list is incomplete, the same applies to credentials
@@ -157,8 +159,8 @@ turning off automatic sync first.
 
 ### Sync history
 
-"Sync history" in the plugin detail page shows local operations and uploads recorded in the
-encrypted remote snapshot separately. Records include time, device name, direction, result, and
+"Sync history" in the plugin detail page opens a dialog with separate tabs for local operations
+and uploads recorded in the encrypted remote snapshot. Expand a record to see details. Records include time, device name, direction, result, and
 configuration keys actually added, changed, or deleted. Credentials are represented by counts only.
 The device uses a locally stored random identifier and the hostname. Local and remote history for
 each target are each limited to 100 recent records or 64 KiB. When snapshot space runs low, history

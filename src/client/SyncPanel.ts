@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { FormEvent, InputHTMLAttributes, MouseEvent } from 'react'
-import { Button, Input, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { FormEvent, InputHTMLAttributes } from 'react'
+import { Button, Input, Modal, StateDot, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { CREDENTIAL_ENTRY } from '../sync-scope.ts'
 import { idSegments } from '../local-only.ts'
 import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './host.ts'
@@ -13,15 +13,12 @@ import type { TreeEntry } from './SelectionTree.ts'
 import { prefix, styles } from './styles.ts'
 
 type Direction = 'push' | 'pull'
-type Scope = 'settings' | 'credentials'
+type Scope = 'settings'
 type SyncTarget = { scope: Scope; direction: Direction }
-type CredentialTarget = { scope: 'credentials'; direction: Direction }
-type ListRequest = CredentialTarget & { action: 'list'; refresh?: boolean }
-type PreviewRequest = { scope: 'settings'; direction: Direction } | (CredentialTarget & { selection: string[] })
-type Pending = SyncTarget & { phase: 'applying' | 'previewing' | 'listingCredentials' }
+type PreviewRequest = SyncTarget
+type Pending = SyncTarget & { phase: 'applying' | 'previewing' }
 type Preview = PreviewRequest & { summary: string; confirmation: string }
-type CredentialPicker = CredentialTarget & { entries?: string[]; selection: string[] }
-type Feedback = SyncTarget & { error: boolean; text: string; retry?: 'list' | 'preview' | 'verifyWrite' }
+type Feedback = SyncTarget & { error: boolean; text: string; noChanges?: boolean }
 type AddressStatus = { error: boolean; message?: string }
 type DraftFields = { url: string; username: string; auto: boolean; localOnly: string[] }
 type Draft = DraftFields & { revision: number | undefined }
@@ -80,23 +77,6 @@ function sameChoices(first: readonly string[], second: readonly string[]) {
   return choices.size === new Set(second).size && second.every(id => choices.has(id))
 }
 
-function credentialNodes(entries: readonly string[], t: Translate): TreeEntry[] {
-  return entries.map(id => {
-    if (id.startsWith('ref:')) return { id, path: [t('credentialRefs'), id.slice('ref:'.length)] }
-    const key = id.slice('record:'.length)
-    const separator = key.indexOf('/')
-    const scope = separator === -1 ? t('credentialUnscoped') : key.slice(0, separator)
-    return { id, path: [t('credentialRecords'), scope, separator === -1 ? key : key.slice(separator + 1)] }
-  })
-}
-
-function credentialPreviewSummary(counts: unknown, direction: Direction, t: Translate) {
-  if (!isObject(counts) || typeof counts.added !== 'number' || typeof counts.replaced !== 'number') return undefined
-  const summary = t(direction === 'push' ? 'credentialChangesPush' : 'credentialChangesPull')
-    .replace('{added}', String(counts.added)).replace('{replaced}', String(counts.replaced))
-  return counts.replaced > 0 ? `${summary}\n${t('credentialOverwriteHint')}` : summary
-}
-
 function isScopeCredential(id: string) {
   return id.startsWith(`${CREDENTIAL_ENTRY}:`)
 }
@@ -147,7 +127,7 @@ function SettingRow({ id, label, hint, state, input }: SettingRowProps) {
     h('div', { className: `${prefix}__row-text` },
       h('div', { className: `${prefix}__label` },
         h('label', { htmlFor: id }, label),
-        state && h('span', { id: stateId, className: `${prefix}__tag`, 'data-configured': state.configured }, state.label),
+        state && h('span', { id: stateId }, h(Tag, { tone: state.configured ? 'success' : 'neutral' }, state.label)),
       ),
       h('div', { className: `${prefix}__note`, id: hintId }, hint),
     ),
@@ -161,7 +141,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const [auxVersion, setAuxVersion] = useState(0)
   const auxBusy = useRef(false)
   const [preview, setPreview] = useState<Preview | null>(null)
-  const [picker, setPicker] = useState<CredentialPicker | null>(null)
+  const [operation, setOperation] = useState<Direction | null>(null)
+  const [scopeDraft, setScopeDraft] = useState<string[] | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [snapshot, setSnapshot] = useState(() => configForm?.getSnapshot())
   const [draft, setDraft] = useState<Draft | null>(null)
@@ -188,13 +169,14 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   const rulesChanged = !sameChoices(localOnly, savedLocalOnly)
   const dirty = accountChanged || auto !== (address?.auto ?? false) || rulesChanged || password !== '' || syncKey !== ''
   const nodes = useMemo(() => scopeNodes(scopeList, t), [scopeList, t])
+  const connectionIdentity = JSON.stringify([address?.url, address?.username, ref, keyRef, savedLocalOnly])
   const [autoStatus, setAutoStatus] = useState('')
   const addressBusy = saving || snapshot?.status === 'loading'
   const active = useRef<{ controller: AbortController; scope: Scope; applying: boolean } | null>(null)
-  const previewButton = useRef<HTMLButtonElement>(null)
-  const previewHeading = useRef<HTMLHeadingElement>(null)
-  const pickerPanel = useRef<HTMLDivElement>(null)
   const feedbackElement = useRef<HTMLParagraphElement>(null)
+  const stageElement = useRef<HTMLParagraphElement>(null)
+  const operationTrigger = useRef<HTMLButtonElement>(null)
+  const restoreOperationFocus = useRef(false)
   const mounted = useRef(false)
 
   useEffect(() => {
@@ -242,10 +224,13 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     return () => { disposed = true; controller.abort() }
   }, [entriesAttempt, snapshot?.revision, saving, credentials, credentialGeneration])
   useEffect(() => {
-    if (active.current?.scope === 'credentials' && !active.current.applying) active.current.controller.abort()
-    setPicker(null)
-    setPreview(current => current?.scope === 'credentials' ? null : current)
-  }, [configForm, snapshot?.revision, address?.url, address?.username, ref, keyRef, credentialGeneration])
+    // 连接和规则变化使预览失效；普通版本通知不会吞掉已完成的结果。
+    if (active.current?.applying || feedback) return
+    active.current?.controller.abort()
+    setPreview(null)
+    setOperation(null)
+    setScopeDraft(null)
+  }, [configForm, connectionIdentity, credentialGeneration])
   useEffect(() => {
     let disposed = false
     setCredentialInfo(null)
@@ -281,7 +266,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     }))
     setAddressStatus(null)
     setPreview(null)
-    setPicker(null)
     setFeedback(null)
   }
 
@@ -299,7 +283,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     setSaving(true)
     setAddressStatus(null)
     setPreview(null)
-    setPicker(null)
     setFeedback(null)
     try {
       const rawUrl = url.trim()
@@ -357,11 +340,14 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     }
   }
   useEffect(() => {
-    if (!pending && document.activeElement === document.body) {
-      if (preview) previewHeading.current?.focus()
-      else if (feedback) feedbackElement.current?.focus()
+    if (!operation && !pending && restoreOperationFocus.current) {
+      restoreOperationFocus.current = false
+      if (document.activeElement === document.body) operationTrigger.current?.focus()
     }
-  }, [pending, preview, feedback])
+    if (!operation) return
+    if (pending || preview) stageElement.current?.focus()
+    else if (feedback) feedbackElement.current?.focus()
+  }, [pending, preview, feedback, operation])
 
   /**
    * 一次同步请求：预览、确认、范围列表都走它。凭据现在跟配置同一次走完，
@@ -378,7 +364,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     active.current = { controller, scope, applying: Boolean(confirmation) }
     setPending({ ...target, phase: confirmation ? 'applying' : 'previewing' })
     setFeedback(null)
-    if (!confirmation) setPreview(null)
+    setPreview(null)
     try {
       const response = await fetch(endpoint, {
         method: 'POST', credentials: 'same-origin', signal: controller.signal,
@@ -388,18 +374,21 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       const result: unknown = await response.json()
       if (!mounted.current || controller.signal.aborted) return
       if (!response.ok) {
-        setFeedback({ ...target, error: true, text: failureText(result, t('requestFailed')) })
+        const reason = failureText(result, t('requestFailed'))
+        setFeedback({ ...target, error: true, text: confirmation ? `${reason}\n${t('outcomeUnknown')}` : reason })
         return
       }
       if (!isObject(result) || typeof result.summary !== 'string') throw new Error('Invalid sync response')
       const { summary } = result
       if (typeof result.confirmation === 'string' && result.confirmation) {
+        if (confirmation) throw new Error('Unexpected confirmation')
         setPreview({ ...intent, confirmation: result.confirmation, summary })
         return
       }
       if (!Array.isArray(result.applied) || !Array.isArray(result.changed)) throw new Error('Invalid sync result')
+      if (!confirmation && (result.changed.length || result.applied.length)) throw new Error('Missing confirmation')
       setPreview(null)
-      setFeedback({ ...target, error: result.applied.length < result.changed.length, text: summary })
+      setFeedback({ ...target, error: result.applied.length < result.changed.length, text: summary, noChanges: !confirmation && result.changed.length === 0 })
       // 写完一轮要重新列范围，本机配置和凭据都可能变了。
       setScopeList(undefined)
       setEntriesError(null)
@@ -407,25 +396,32 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     } catch {
       if (controller.signal.aborted || !mounted.current) return
       setPreview(null)
-      const retry: Feedback['retry'] = confirmation ? 'verifyWrite' : undefined
-      setFeedback({ ...target, error: true, text: t(confirmation ? 'outcomeUnknown' : 'requestFailed'), ...(retry && { retry }) })
+      setFeedback({ ...target, error: true, text: t(confirmation ? 'outcomeUnknown' : 'requestFailed') })
     } finally {
       active.current = null
-      if (mounted.current) setPending(null)
+      if (mounted.current) {
+        setPending(null)
+        // 未收到完整结果也可能发生部分写入，重新读取，不把旧范围当成当前状态。
+        if (confirmation) setEntriesAttempt(value => value + 1)
+      }
     }
   }
 
-  function start(event: MouseEvent<HTMLButtonElement>, target: SyncTarget) {
-    if (active.current || auxBusy.current) return
+  function start(target: SyncTarget) {
+    if (active.current || auxBusy.current || addressBusy || dirty || !address?.url ||
+        configForm?.getSnapshot().revision !== snapshot?.revision) return
     setAuxVersion(value => value + 1)
-    previewButton.current = event.currentTarget
+    setOperation(target.direction)
     void request({ scope: 'settings', direction: target.direction })
   }
 
   function cancel() {
+    if (active.current?.applying) return
+    restoreOperationFocus.current = true
+    active.current?.controller.abort()
     setPreview(null)
     setFeedback(null)
-    previewButton.current?.focus()
+    setOperation(null)
   }
 
   function beginAux() {
@@ -435,6 +431,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     setAuxPending(true)
     setPreview(null)
     setFeedback(null)
+    setOperation(null)
     return true
   }
   function endAux() {
@@ -458,24 +455,11 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   }
 
   const syncDisabled = !address?.url || dirty || Boolean(addressBusy || pending || auxPending)
-  const auxProps = { locale: t('title') === '同步配置' ? 'zh' : 'en', disabled: syncDisabled,
+  const auxProps = { locale: t('title') === '同步配置' ? 'zh' : 'en', disabled: syncDisabled, contextIdentity: `${connectionIdentity}:${credentialGeneration}`,
     begin: beginAux, end: endAux, onComplete: refreshAfterAux }
-  const auxKey = JSON.stringify([snapshot?.revision, address?.url, address?.username, ref, keyRef, credentialGeneration, auxVersion])
+  // 同步成功可能刷新宿主的配置版本；只有连接与规则确实变化时才重建辅助弹窗。
+  const auxKey = String(auxVersion)
   const actionButton = { type: 'button', variant: 'outline', size: 'sm' } as const
-
-  function syncProgress(scope: Scope) {
-    return pending?.scope === scope && h('div', { role: 'status' },
-      h('p', null, t(pending.phase)), h('progress', { 'aria-label': t(pending.phase) }),
-    )
-  }
-
-  function syncFeedback(status: Feedback) {
-    return h('p', {
-      ref: feedbackElement, tabIndex: -1,
-      className: `${prefix}__summary` + (status.error ? ` ${prefix}__error` : ''),
-      role: status.error ? 'alert' : 'status',
-    }, status.text)
-  }
 
   function settingsActions() {
     const scope = 'settings'
@@ -483,26 +467,35 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     return h('section', { className: `${prefix}__group`, 'aria-labelledby': heading },
       h('h3', { id: heading }, t('operations')),
       h('p', { className: `${prefix}__hint` }, t('introduction')),
-      address?.auto && autoStatus && h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus),
+      address?.auto && autoStatus && h('details', { className: `${prefix}__auto-status` },
+        h('summary', null, t('autoStatus')), h('p', { className: `${prefix}__summary`, role: 'status' }, autoStatus)),
       h('div', { className: `${prefix}__actions` },
         ...(['push', 'pull'] as const).map(direction => h(Button, { ...actionButton, key: direction, disabled: syncDisabled,
-          onClick: (event: MouseEvent<HTMLButtonElement>) => start(event, { scope, direction }),
+          'aria-haspopup': 'dialog', onClick: event => { operationTrigger.current = event.currentTarget; start({ scope, direction }) },
         }, t(direction))),
+        h(ConflictPanel, { key: auxKey, ...auxProps }),
       ),
-      syncProgress(scope),
-      preview?.scope === scope && h('div', { className: `${prefix}__preview` },
-        h('h4', { id: `${heading}-preview`, tabIndex: -1, ref: previewHeading }, t('preview')),
-        h('p', { className: `${prefix}__hint`, role: 'status' }, t('previewScrollHint')),
-        h('div', { className: `${prefix}__preview-scroll`, role: 'region', tabIndex: 0,
-          'aria-labelledby': `${heading}-preview`,
-        }, h('p', { className: `${prefix}__summary` }, preview.summary)),
-        h('div', { className: `${prefix}__actions` },
-          h(Button, { ...actionButton, onClick: cancel }, t('cancel')),
-          h(Button, { ...actionButton, disabled: syncDisabled, onClick: () => void request(preview) },
-            t(preview.direction === 'push' ? 'applyPush' : 'applyPull')),
-        ),
-      ),
-      feedback?.scope === scope && syncFeedback(feedback),
+      h('div', { className: `${prefix}__toolbar` },
+        h(RecoveryPanel, { key: `recovery-${auxKey}`, ...auxProps, showHistory: true })),
+      h(Modal, { open: operation !== null, onClose: cancel,
+        title: t(operation === 'push' ? 'uploadTitle' : 'downloadTitle'), closeLabel: t('close'),
+        className: `${prefix}__dialog ${prefix}__dialog-wide${pending?.phase === 'applying' ? ` ${prefix}__dialog-locked` : ''}`, contentClassName: `${prefix}__dialog-content`,
+        onKeyDownCapture: event => {
+          if (active.current?.applying && event.key === 'Tab') { event.preventDefault(); stageElement.current?.focus() }
+        },
+        footer: pending ? h(Button, { variant: 'outline', disabled: pending.phase === 'applying', onClick: cancel }, t(pending.phase === 'applying' ? 'applying' : 'cancel'))
+          : preview ? h('div', { className: `${prefix}__dialog-footer` },
+            h(Button, { variant: 'outline', onClick: cancel }, t('cancel')),
+            h(Button, { variant: 'primary', disabled: syncDisabled, onClick: () => void request(preview) }, t(preview.direction === 'push' ? 'applyPush' : 'applyPull')))
+          : h(Button, { variant: 'primary', onClick: cancel }, t('close')),
+      }, h('div', { className: `${prefix}__dialog-body` },
+        pending && h('p', { ref: stageElement, tabIndex: -1, className: `${prefix}__status`, role: 'status' }, h(StateDot, { state: 'ongoing' }), t(pending.phase)),
+        preview && h('p', { ref: stageElement, className: `${prefix}__summary`, tabIndex: -1 }, preview.summary),
+        feedback && h('div', { className: `${prefix}__dialog-body` },
+          h('p', { className: `${prefix}__status`, role: feedback.error ? 'alert' : 'status',
+            ref: feedbackElement, tabIndex: -1 }, h(StateDot, { state: feedback.error ? 'error' : 'done' }), t(feedback.error ? 'syncIncomplete' : feedback.noChanges ? 'syncNoChanges' : 'syncFinished')),
+          h('p', { className: `${prefix}__summary` }, feedback.text)),
+      )),
     )
   }
 
@@ -525,7 +518,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           state: secretState(ref),
           input: {
             type: 'password', autoComplete: 'new-password', value: password, maxLength: 1024, disabled: passwordDisabled,
-            onChange: event => { setPassword(event.currentTarget.value); setAddressStatus(null); setPreview(null); setPicker(null); setFeedback(null) },
+            onChange: event => { setPassword(event.currentTarget.value); setAddressStatus(null); setPreview(null); setFeedback(null) },
           },
         }),
         h(SettingRow, { id: `${prefix}-key`, label: t('syncKey'),
@@ -534,7 +527,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
           input: {
             type: 'password', autoComplete: 'new-password', value: syncKey,
             disabled: fieldDisabled || !credentials || credentialInfo?.[keyRef]?.writable === false,
-            onChange: event => { setSyncKey(event.currentTarget.value); setAddressStatus(null); setPreview(null); setPicker(null); setFeedback(null) },
+            onChange: event => { setSyncKey(event.currentTarget.value); setAddressStatus(null); setPreview(null); setFeedback(null) },
           },
         }),
         h('div', { className: `${prefix}__row` },
@@ -548,18 +541,27 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
            onChange: checked => edit('auto', checked),
           }),
         ),
-        h('section', { className: `${prefix}__preview`, 'aria-labelledby': `${prefix}-scope` },
+        h('div', { className: `${prefix}__row` },
+          h('div', { className: `${prefix}__row-text` }, h('div', { className: `${prefix}__label` }, t('syncScope')),
+            h('div', { className: `${prefix}__note` }, localOnly.length ? t('scopeRuleCount').replace('{count}', String(localOnly.length)) : t('scopeAll'))),
+          h('div', { className: `${prefix}__row-action` }, h(Button, { ...actionButton, 'aria-haspopup': 'dialog', disabled: Boolean(addressBusy || pending || auxPending), onClick: () => setScopeDraft([...localOnly]) }, t('scopeOpen'))),
+        ),
+        h(Modal, { open: scopeDraft !== null, onClose: () => setScopeDraft(null), title: t('syncScope'), closeLabel: t('close'),
+          className: `${prefix}__dialog ${prefix}__dialog-wide`, contentClassName: `${prefix}__dialog-content`,
+          footer: h('div', { className: `${prefix}__dialog-footer` },
+            h(Button, { variant: 'outline', onClick: () => setScopeDraft(null) }, t('cancel')),
+            h(Button, { variant: 'primary', disabled: fieldDisabled, onClick: () => { if (scopeDraft) edit('localOnly', scopeDraft); setScopeDraft(null) } }, t('scopeDone'))),
+        }, h('section', { className: `${prefix}__dialog-body`, 'aria-label': t('syncScope') },
           h('div', { className: `${prefix}__scope-heading` },
-            h('h4', { id: `${prefix}-scope` }, t('syncScope')),
+           h('h4', { id: `${prefix}-scope` }, t('scopeItems')),
             h(Button, { ...actionButton, disabled: Boolean(addressBusy || pending || auxPending) || (!scopeList && !entriesError),
               onClick: () => { setScopeList(undefined); setEntriesError(null); setEntriesAttempt(value => value + 1) },
             }, t(entriesError || scopeList?.remoteStatus === 'unavailable' ? 'retry' : 'scopeRefresh')),
           ),
-          h('p', { className: `${prefix}__hint` }, t('syncScopeHint')),
+           h('p', { className: `${prefix}__hint` }, t('syncScopeHint')),
+           h('p', { className: `${prefix}__hint` }, t('scopeDraftHint')),
           (accountChanged || password !== '' || syncKey !== '') && h('p', { className: `${prefix}__hint` }, t('scopeUsesSavedConnection')),
-          !scopeList && !entriesError && h('div', { role: 'status' },
-            h('p', null, t('syncScopeLoading')), h('progress', { 'aria-label': t('syncScopeLoading') }),
-          ),
+           !scopeList && !entriesError && h('p', { role: 'status', className: `${prefix}__status` }, h(StateDot, { state: 'ongoing' }), t('syncScopeLoading')),
           entriesError && h('p', { role: 'alert', className: `${prefix}__error ${prefix}__summary` }, entriesError),
           scopeList?.remoteStatus === 'not-configured' && h('p', { className: `${prefix}__hint`, role: 'status' }, t('scopeRemoteUnconfigured')),
           scopeList?.remoteStatus === 'unavailable' && h('p', { className: `${prefix}__hint ${prefix}__summary`, role: 'status' },
@@ -573,12 +575,12 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
             t(!scopeList.localCredentialsAvailable ? 'scopeListReadEmpty' : scopeList.remoteStatus === 'ready' ? 'syncScopeEmpty' : 'syncScopeLocalEmpty')),
           // 凭据行不显示具体值，只用同一套「勾选＝参与同步」的规则；勾掉写成本机规则，保存后生效。
           h(SelectionTree, { kind: 'localOnly', t, entries: nodes, values: scopeList?.values,
-            stale: scopeList?.stale.filter(rule => localOnly.includes(rule)),
+             stale: scopeList?.stale.filter(rule => scopeDraft?.includes(rule)),
             incomplete: scopeList?.remoteStatus !== 'ready' || !scopeList.localCredentialsAvailable,
-            rules: localOnly, disabled: fieldDisabled,
-            labelledBy: `${prefix}-scope`, onChange: next => edit('localOnly', next),
+             rules: scopeDraft ?? localOnly, disabled: fieldDisabled,
+             labelledBy: `${prefix}-scope`, onChange: setScopeDraft,
           }),
-        ),
+        )),
         h('div', { className: `${prefix}__actions` },
           h(Button, { type: 'submit', variant: 'primary', size: 'sm', disabled: fieldDisabled || !dirty }, t(saving ? 'saving' : 'save')),
           (dirty || addressStatus?.error) && h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: Boolean(addressBusy || pending || auxPending), onClick: resetDraft }, t(addressStatus?.error ? 'reloadAddress' : 'discard')),
@@ -592,7 +594,5 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       ),
     ),
     settingsActions(),
-    h(ConflictPanel, { key: auxKey, ...auxProps }),
-    h(RecoveryPanel, { key: `recovery-${auxKey}`, ...auxProps, showHistory: true }),
   )
 }
