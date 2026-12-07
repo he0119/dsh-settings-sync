@@ -39,7 +39,7 @@ interface Harness {
 
 /** 假宿主：仅提供插件要用的三个服务，配置补丁里放一条两个键的条目。 */
 async function harness(sync: { url?: string; localOnly?: string[] } = {}, filename?: string,
-  configs?: Map<string, PatchConfig>, documentPath?: string): Promise<Harness> {
+  configs?: Map<string, PatchConfig>, documentPath?: string, inherited?: Map<string, PatchConfig>): Promise<Harness> {
   const ctx = new Context()
   for (const name of ['settings', 'configEditor', 'webServer', 'credentials']) ctx.provide(name)
   const credentialProvider = { resolve: async () => ({ value: key.toString('hex'), source: 'test' }) }
@@ -53,9 +53,10 @@ async function harness(sync: { url?: string; localOnly?: string[] } = {}, filena
       [{ entry: { options: { id: 'demo' } }, override: { enabled: true, name: 'demo-name',
       secret: 'local-secret', computed: { __jsExpr: 'local-expression' } } }],
     entries: () => (configs ? [...configs.keys()] : ['demo', 'empty-plugin']).map(id => ({ options: { id } })),
-    editRow: async (row: { options: { id: string } }, change: () => PatchConfig) => {
+    editRow: async (row: { options: { id: string } }, change: (current: PatchConfig, inherited: PatchConfig) => PatchConfig) => {
       assert.ok(configs, '列范围不能写本机')
-      configs.set(row.options.id, change())
+      const id = row.options.id
+      configs.set(id, change(configs.get(id) ?? {}, inherited?.get(id) ?? {}))
     },
   })
   let route: SyncRoute | undefined
@@ -332,10 +333,16 @@ test('真实宿主接口先备份上传和下载，随后通过预览确认恢�
     return result.body as { applied: string[]; failed?: boolean }
   }
   assert.deepEqual(await list(), [])
+  assert.deepEqual((await host.post({ direction: 'history', action: 'list' })).body, { local: [], remote: [] })
   await confirm({ direction: 'push' })
   assert.deepEqual(decodeSnapshot(bytes, key).entries.get('demo'), { value: 2 })
   const remote = (await list()).find(item => item.target === 'remote')!
   assert.ok(remote)
+  let history = (await host.post({ direction: 'history', action: 'list' })).body as { local: import('../src/history.ts').HistoryRecord[]; remote: import('../src/history.ts').HistoryRecord[] }
+  assert.equal(history.local.length, 1)
+  assert.equal(history.remote.length, 1)
+  assert.equal(history.local[0].device.id, history.remote[0].device.id)
+  assert.deepEqual(history.remote[0].changes, [{ entryId: 'demo', path: ['value'], action: 'modified', direction: 'push' }])
   await confirm({ direction: 'restore', backupId: remote.id })
   assert.deepEqual(decodeSnapshot(bytes, key).entries.get('demo'), { value: 1 })
   await confirm({ direction: 'pull' })
@@ -348,4 +355,27 @@ test('真实宿主接口先备份上传和下载，随后通过预览确认恢�
   assert.equal(restored.failed, undefined)
   assert.deepEqual(configs.get('demo'), { value: 2, secret: 'fake-secret', unrelated: true })
   assert.doesNotMatch(JSON.stringify(await list()), /fake-secret/)
+  history = (await host.post({ direction: 'history', action: 'list' })).body as typeof history
+  assert.deepEqual(history.local.map(record => record.direction), ['restore', 'pull', 'restore', 'push'])
+  assert.deepEqual(history.remote.map(record => record.direction), ['restore', 'push'])
+  assert.doesNotMatch(JSON.stringify(history), /fake-secret|unrelated/)
+})
+
+test('下载非空配置与宿主继承值相同时明确拒绝，不建立虚假的基准', async t => {
+  const configs = new Map<string, PatchConfig>([['demo', { value: 2 }]])
+  const bytes = encodeSnapshot({ entries: new Map([['demo', { value: 1 }]]), credentials: emptyCredentials() }, key)
+  const fetcher = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (url: string | URL, options?: RequestInit) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetcher(url, options)
+    assert.equal(options?.method, 'GET')
+    return new Response(bytes, { status: 200, headers: { etag: '"v1"' } })
+  })
+  const host = await harness({ url: remoteUrl }, undefined, configs, undefined, new Map([['demo', { value: 1 }]]))
+  t.after(() => host.dispose())
+  const preview = await host.post({ direction: 'pull' })
+  const result = await host.post({ direction: 'pull', confirmation: (preview.body as { confirmation: string }).confirmation })
+  assert.equal(result.status, 200)
+  assert.deepEqual((result.body as { applied: string[] }).applied, [])
+  assert.match((result.body as { summary: string }).summary, /无法保留显式补丁/)
+  assert.deepEqual(configs.get('demo'), { value: 2 })
 })

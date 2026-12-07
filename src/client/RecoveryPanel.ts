@@ -26,6 +26,7 @@ const zh = {
   configWritten: '实际写入的配置键：{count} 个', attempted: '尝试改动的配置键：{count} 个',
   omitted: '另有 {count} 个已写入的配置键未逐项列出。',
   credentialChanges: '凭据：新增 {added} 项，替换 {replaced} 项。',
+  credentialsRestored: '凭据：恢复 {count} 项。',
   push: '上传', pull: '下载', auto: '自动同步', resolve: '解决冲突', restore: '恢复备份',
   success: '成功', partial: '部分完成', failed: '未完成', web: '手动操作',
   added: '新增', modified: '修改', deleted: '删除',
@@ -60,6 +61,7 @@ const en = {
   configWritten: 'Configuration keys written: {count}', attempted: 'Configuration keys attempted: {count}',
   omitted: '{count} other keys were written but are not individually listed.',
   credentialChanges: 'Credentials: {added} added, {replaced} replaced.',
+  credentialsRestored: 'Credentials restored: {count}.',
   push: 'Upload', pull: 'Download', auto: 'Automatic sync', resolve: 'Resolve conflicts', restore: 'Restore backup',
   success: 'Successful', partial: 'Partially completed', failed: 'Failed', web: 'Manual operation',
   added: 'Add', modified: 'Modify', deleted: 'Delete',
@@ -119,6 +121,7 @@ function historyRecord(record: HistoryRecord, words: Words, date: (value: string
         `${words[change.direction]} · ${words[change.action]} · `, historyKey(change))))),
     record.omittedChanges > 0 && h('p', { className: `${prefix}__note` }, message(words.omitted, { count: record.omittedChanges })),
     record.credentials && h('p', null, message(words.credentialChanges, record.credentials)),
+    record.restoredCredentials !== undefined && h('p', null, message(words.credentialsRestored, { count: record.restoredCredentials })),
   )
 }
 

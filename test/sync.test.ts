@@ -3,6 +3,7 @@ import test from 'node:test'
 import { MissingEntryError, SyncError } from '../src/error.ts'
 import { decodeSnapshot, encodeSnapshot } from '../src/snapshot.ts'
 import { createSync } from '../src/sync.ts'
+import type { HistoryRecord, HistoryStore } from '../src/history.ts'
 import type { PatchAccess } from '../src/sync.ts'
 import { stripExpressions, stripPaths, stripWhere } from '../src/patch-view.ts'
 import type { PatchConfig } from '../src/patch-view.ts'
@@ -666,4 +667,81 @@ test('备份保存失败时停止同步目标写入，预览不生成备份', as
     assert.equal(remote.state.writes, 0)
     assert.deepEqual(written, [])
   }
+})
+
+test('历史只记录实际成功的写入，失败和部分成功不计入未写的键', async () => {
+  const { access, files } = fixture({ a: { value: 1 }, b: { value: 1 } })
+  const original = new Map([['a', { value: 2 }], ['b', { value: 2 }]])
+  const remote = transport(encodeSnapshot({ entries: original, credentials: { refs: {}, records: {} } }, key))
+  const failing: PatchAccess = { read: access.read, async write(id, value) {
+    if (id === 'b') throw new SyncError('写入被拒绝')
+    await access.write(id, value)
+  } }
+  const records: HistoryRecord[] = []
+  const history: HistoryStore = { device: async () => ({ device: { id: '29f70595-b4bc-4ec3-8560-f9cd5db1ee28', name: '测试设备' } }),
+    read: async () => ({ records }), append: async (_target, record) => { records.unshift(record); return {} } }
+  const sync = createSync(failing)
+  const args = { direction: 'pull' as const, url: 'https://dav.test/settings.bin', key, access: failing, transport: remote.transport, history }
+  const preview = await sync(args)
+  assert.equal(records.length, 0)
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual(result.applied, ['a:value'])
+  assert.equal(records[0].result, 'partial')
+  assert.equal(records[0].attemptedChanges, 2)
+  assert.deepEqual(records[0].changes, [{ entryId: 'a', path: ['value'], action: 'modified', direction: 'pull' }])
+  const second = await sync(args)
+  await sync({ ...args, confirmation: second.confirmation })
+  assert.equal(records[0].result, 'failed')
+  assert.deepEqual(records[0].changes, [])
+  assert.deepEqual(files.get('b'), { value: 1 })
+})
+
+test('历史不把跳过未安装条目误报为写入失败', async () => {
+  const { access } = fixture({ demo: { value: 1 } })
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', { value: 2 }], ['absent', { value: 3 }]]), credentials: { refs: {}, records: {} } }, key))
+  const target: PatchAccess = { read: access.read, async write(id, value) {
+    if (id === 'absent') throw new MissingEntryError('条目不存在')
+    await access.write(id, value)
+  } }
+  const records: HistoryRecord[] = []
+  const history: HistoryStore = { device: async () => ({ device: { id: '29f70595-b4bc-4ec3-8560-f9cd5db1ee28', name: '测试设备' } }),
+    read: async () => ({ records }), append: async (_target, record) => { records.unshift(record); return {} } }
+  const sync = createSync(target)
+  const args = { direction: 'pull' as const, url: 'https://dav.test/settings.bin', key, access: target, transport: remote.transport, history }
+  let preview = await sync(args)
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual(result.applied, ['demo:value'])
+  assert.equal(records[0].result, 'success')
+  assert.equal(records[0].attemptedChanges, 1)
+  preview = await sync(args)
+  await sync({ ...args, confirmation: preview.confirmation })
+  assert.equal(records.length, 1)
+})
+
+test('自动同步实际增删与手动凭据写入的历史会进入加密快照', async () => {
+  const { access, files } = fixture({ demo: { gone: 'private-value', common: true } })
+  const remote = transport(encodeSnapshot({ entries: access.read(), credentials: { refs: {}, records: {} } }, key))
+  const records: HistoryRecord[] = []
+  const history: HistoryStore = { device: async () => ({ device: { id: '29f70595-b4bc-4ec3-8560-f9cd5db1ee28', name: '测试设备' } }),
+    read: async () => ({ records }), append: async (_target, record) => { records.unshift(record); return {} } }
+  const sync = createSync(access)
+  const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport, history }
+  await sync({ ...args, direction: 'auto' })
+  assert.equal(records.length, 0)
+  files.set('demo', { common: true, added: 1 })
+  await sync({ ...args, direction: 'auto' })
+  assert.equal(records[0].direction, 'auto')
+  assert.deepEqual(records[0].changes.map(change => change.action).sort(), ['added', 'deleted'])
+  assert.equal(decodeSnapshot(remote.state.bytes!, key).history?.length, 1)
+  await sync({ ...args, direction: 'auto' })
+  assert.equal(records.length, 1)
+  const credentials = async () => ({ summary: '凭据：新增 1 项，覆盖同名凭据 0 项。', edited: true,
+    saved: { refs: { PRIVATE_KEY: 'fake-key' }, records: {} }, counts: { added: 1, replaced: 0 } })
+  const push = { ...args, direction: 'push' as const, credentials }
+  const preview = await sync(push)
+  await sync({ ...push, confirmation: preview.confirmation })
+  const historyRecords = decodeSnapshot(remote.state.bytes!, key).history!
+  assert.equal(historyRecords.length, 2)
+  assert.deepEqual(historyRecords[0].credentials, { added: 1, replaced: 0 })
+  assert.doesNotMatch(JSON.stringify(historyRecords), /private-value|PRIVATE_KEY|fake-key/)
 })

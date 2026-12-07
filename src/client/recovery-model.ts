@@ -24,6 +24,7 @@ export interface HistoryRecord {
   omittedChanges: number
   attemptedChanges?: number
   credentials?: { added: number; replaced: number }
+  restoredCredentials?: number
 }
 
 export interface HistoryList { local: HistoryRecord[]; remote: HistoryRecord[]; warning?: string }
@@ -82,6 +83,7 @@ function parseRecord(value: unknown): HistoryRecord | undefined {
       (value.channel !== undefined && value.channel !== 'web' && value.channel !== 'auto') ||
       (value.omittedChanges !== undefined && !count(value.omittedChanges)) ||
       (value.attemptedChanges !== undefined && !count(value.attemptedChanges)) || !Array.isArray(value.changes)) return undefined
+  if (value.restoredCredentials !== undefined && !count(value.restoredCredentials)) return undefined
   const changes: HistoryChange[] = []
   for (const raw of value.changes) {
     const change = parseChange(raw)
@@ -95,7 +97,8 @@ function parseRecord(value: unknown): HistoryRecord | undefined {
   }
   return { id: value.id, time: value.time, device: { id: value.device.id, name: value.device.name },
     direction: value.direction, result: value.result, channel: value.channel, changes,
-    omittedChanges: value.omittedChanges ?? 0, attemptedChanges: value.attemptedChanges, credentials }
+    omittedChanges: value.omittedChanges ?? 0, attemptedChanges: value.attemptedChanges, credentials,
+    restoredCredentials: value.restoredCredentials }
 }
 
 function parseRecords(values: unknown): HistoryRecord[] | undefined {

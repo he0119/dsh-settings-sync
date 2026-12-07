@@ -4,6 +4,8 @@ import { DOCUMENT_VERSION, parseCredentialsDocument } from '@deepseek-ai/dsh-cre
 import { stringify } from 'yaml'
 import { assertSyncable } from './patch-view.ts'
 import type { PatchConfig } from './patch-view.ts'
+import { fitHistory, parseHistory, REMOTE_HISTORY_WARNING } from './history.ts'
+import type { HistoryRecord } from './history.ts'
 
 export type { PatchConfig } from './patch-view.ts'
 
@@ -26,6 +28,15 @@ export interface SnapshotCredentials {
 export interface SnapshotContents {
   entries: ReadonlyMap<string, PatchConfig>
   credentials: SnapshotCredentials
+  /** 可选字段仍在 v1 的密文里。旧客户端能读取配置、但重新上传时可能丢掉历史。 */
+  history?: readonly HistoryRecord[]
+}
+
+export interface DecodedSnapshot {
+  entries: Map<string, PatchConfig>
+  credentials: SnapshotCredentials
+  history?: HistoryRecord[]
+  historyWarning?: string
 }
 
 export function encryptionKey(secret: string | undefined): SnapshotKey {
@@ -63,8 +74,8 @@ export function emptyCredentials(): SnapshotCredentials {
   return { refs: {}, records: {} }
 }
 
-export function encodeSnapshot(contents: SnapshotContents, key: SnapshotKey) {
-  const { entries, credentials } = contents
+export function encodeSnapshot(contents: SnapshotContents, key: SnapshotKey, onHistoryWarning?: (warning: string) => void) {
+  const { entries, credentials, history } = contents
   const pairs = [...entries].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
   for (const [id, config] of pairs) {
     if (!ENTRY_ID.test(id)) throw new SyncError('快照里的条目 ID 无效。')
@@ -73,9 +84,27 @@ export function encodeSnapshot(contents: SnapshotContents, key: SnapshotKey) {
   if (!pairs.length && !Object.keys(credentials.refs).length && !Object.keys(credentials.records).length) {
     throw new SyncError('没有可同步的配置或凭据。')
   }
-  const plaintext = JSON.stringify({ entries: pairs, credentials: checkCredentials(credentials) })
-  if (HEADER.length + IV_LENGTH + TAG_LENGTH + Buffer.byteLength(plaintext) > MAX_SNAPSHOT_BYTES) {
+  const base = { entries: pairs, credentials: checkCredentials(credentials) }
+  let plaintext = JSON.stringify(base)
+  const available = MAX_SNAPSHOT_BYTES - HEADER.length - IV_LENGTH - TAG_LENGTH - Buffer.byteLength(plaintext)
+  if (available < 0) {
     throw new SyncError('同步快照超过 256 KiB。请把不参与同步的条目设为仅本机。')
+  }
+  if (history !== undefined) {
+    // 即使快照已接近上限，也不能为了历史而拒绝本来可以上传的配置和凭据。
+    try {
+      const checked = parseHistory(history)
+      const fitted = fitHistory(checked, available - Buffer.byteLength(',"history":'))
+      if (fitted.length > 0) {
+        plaintext = `${plaintext.slice(0, -1)},"history":${JSON.stringify(fitted)}}`
+      }
+      if (fitted.length !== checked.length || fitted[0]?.omittedChanges !== checked[0]?.omittedChanges) {
+        onHistoryWarning?.(fitted.length ? '远端快照空间不足，已缩减同步历史。' :
+          '远端快照空间不足，本轮未携带同步历史；配置与凭据仍可上传。')
+      }
+    } catch {
+      onHistoryWarning?.(REMOTE_HISTORY_WARNING)
+    }
   }
   const iv = randomBytes(IV_LENGTH)
   const cipher = createCipheriv('aes-256-gcm', key, iv)
@@ -85,7 +114,7 @@ export function encodeSnapshot(contents: SnapshotContents, key: SnapshotKey) {
 }
 
 /** 解出快照里的配置条目和凭据。 */
-export function decodeSnapshot(bytes: Buffer, key: SnapshotKey): { entries: Map<string, PatchConfig>; credentials: SnapshotCredentials } {
+export function decodeSnapshot(bytes: Buffer, key: SnapshotKey): DecodedSnapshot {
   try {
     const offset = HEADER.length + IV_LENGTH + TAG_LENGTH
     if (bytes.length <= offset || bytes.length > MAX_SNAPSHOT_BYTES ||
@@ -96,9 +125,13 @@ export function decodeSnapshot(bytes: Buffer, key: SnapshotKey): { entries: Map<
     const plaintext = Buffer.concat([decipher.update(bytes.subarray(offset)), decipher.final()])
     const document: unknown = JSON.parse(plaintext.toString())
     if (typeof document !== 'object' || document === null) throw new Error()
-    const { entries, credentials } = document as { entries: unknown; credentials?: unknown }
+    const { entries, credentials, history } = document as { entries: unknown; credentials?: unknown; history?: unknown }
     if (!Array.isArray(entries) || !entries.every(isEntry)) throw new Error()
-    return { entries: new Map(entries), credentials: checkCredentials(credentials ?? emptyCredentials()) }
+    const result: DecodedSnapshot = { entries: new Map(entries), credentials: checkCredentials(credentials ?? emptyCredentials()) }
+    if (Object.hasOwn(document, 'history')) {
+      try { result.history = parseHistory(history) } catch { result.historyWarning = REMOTE_HISTORY_WARNING }
+    }
+    return result
   } catch (error) {
     if (error instanceof SyncError) throw error
     throw new SyncError('无法读取远端快照。请检查密钥是否相同，以及文件是否由本插件生成。')

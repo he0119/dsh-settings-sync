@@ -12,6 +12,8 @@ import type { Baseline, BaselineEntry, BaselineStore, BaselineValue } from './ba
 import { createConflictPlan } from './conflict-plan.ts'
 import type { ConflictChoice, ConflictDifference } from './conflict-plan.ts'
 import type { BackupInput } from './backup-store.ts'
+import { appendHistory, historyTarget, makeHistoryRecord } from './history.ts'
+import type { HistoryDevice, HistoryRecordInput, HistoryStore } from './history.ts'
 
 /** 本机补丁文件的读写入口：读回每条目当前 config，按条目写回合并后的 config。 */
 export interface PatchAccess {
@@ -68,6 +70,7 @@ export interface SyncOptions {
   channel?: SyncChannel
   checkActive?: () => void
   backup?: (input: BackupInput) => Promise<void>
+  history?: HistoryStore
   /** 凭据那一半：给了就一起进预览和确认，凭据和配置写进同一份加密快照；自动同步不传。 */
   credentials?: (input: { direction: 'push' | 'pull'; signal?: AbortSignal; dryRun: boolean; saved: SnapshotCredentials; expectedRevision?: string }) => Promise<CredentialPlan | null>
   /** 自动同步只用来提示还有凭据没处理，不出内容。 */
@@ -271,7 +274,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
   async function invalidateBaseline() { await save(EMPTY_BASELINE) }
 
   async function applyPull(changes: readonly EntryChange[], rawLocal: ReadonlyMap<string, PatchConfig>,
-    onApplied: (id: string, next: PatchConfig) => Promise<void>,
+    onApplied: (id: string, next: PatchConfig, changes: readonly EntryChange[]) => Promise<void>,
     beforeWrite: (updated: ReadonlyMap<string, PatchConfig>, changes: readonly EntryChange[]) => Promise<void>,
     signal?: AbortSignal, checkActive?: () => void): Promise<PullOutcome> {
     const applied: string[] = []
@@ -301,7 +304,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         if (change.id !== id) continue
         applied.push(changeId(change))
       }
-      try { await onApplied(id, next) } catch (error) {
+      try { await onApplied(id, next, changes.filter(change => change.id === id)) } catch (error) {
         return { applied, skipped, failure: { id, reason: error instanceof SyncError ? error.message : '保存同步基准失败。' } }
       }
     }
@@ -314,7 +317,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
     commitRemote: (next: Map<string, PatchConfig>, changes: readonly EntryChange[], credentials: SnapshotCredentials) => Promise<void>,
     baseline: Baseline, digest: Digest, rawRemote: ReadonlyMap<string, PatchConfig>,
     prepare: (changes: readonly EntryChange[]) => Promise<void>,
-    onPull: (id: string, next: PatchConfig) => Promise<void>, onPush: (next: Map<string, PatchConfig>) => Promise<void>,
+    onPull: (id: string, next: PatchConfig, changes: readonly EntryChange[]) => Promise<void>, onPush: (next: Map<string, PatchConfig>) => Promise<void>,
     beforeLocal: (updated: ReadonlyMap<string, PatchConfig>, changes: readonly EntryChange[]) => Promise<void>,
     signal?: AbortSignal, checkActive?: () => void, credentials: SnapshotCredentials = emptyCredentials()): Promise<AutoSyncResult> {
     let push: EntryChange[] = []
@@ -323,6 +326,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
     const conflictPaths: EntryPath[] = []
     const blockedPaths = [...excluded]
     let skippedText = ''
+    let appliedPull = 0
     for (const id of new Set([...local.keys(), ...remote.keys(), ...baseline.keys()])) {
       const left = flattenConfig(local.get(id) ?? {})
       const right = flattenConfig(remote.get(id) ?? {})
@@ -358,7 +362,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
     pull = pull.filter(change => eligible.has(change))
     await prepare([...push, ...pull])
     if (pull.length) {
-      const { skipped, failure } = await applyPull(pull, rawLocal, onPull, beforeLocal, signal, checkActive)
+      const { applied, skipped, failure } = await applyPull(pull, rawLocal, onPull, beforeLocal, signal, checkActive)
+      appliedPull = applied.length
       if (failure) {
         throw new SyncError(`自动下载在「${failure.id}」处中断。${failure.reason ?? '请检查本机配置。'}`)
       }
@@ -376,7 +381,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
     }
     const uniqueConflicts = [...new Set(conflicts)]
     const notes = uniqueConflicts.length ? `需要手动确认：${uniqueConflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${uniqueConflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
-    return { summary: `自动同步上传 ${push.length} 项，下载 ${pull.length} 项。${skippedText}${notes}` }
+    return { summary: `自动同步上传 ${push.length} 项，下载 ${appliedPull} 项。${skippedText}${notes}` }
   }
 
   function sync(options: SyncOptions & ManualSyncInput): Promise<ManualSyncResult>
@@ -389,6 +394,38 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
     if (!['push', 'pull', 'auto', 'resolve'].includes(direction)) throw new SyncError('请选择上传、下载或逐项同步。')
     if (busy.current) throw new SyncError('上一轮同步还在运行。请等它结束后重新预览。')
     busy.current = true
+    const completed: Array<EntryChange & { direction: 'push' | 'pull' }> = []
+    let attemptedChanges = 0
+    let credentialAttempted = false
+    let credentialApplied = false
+    let appliedCounts: HistoryRecordInput['credentials']
+    let started = direction === 'auto'
+    let deviceRequest: Promise<HistoryDevice | undefined> | undefined
+    const historyWarnings = new Set<string>()
+    const history = options.history
+    const historyScope = historyTarget(url, username, key)
+    function historyWarn(message: string | undefined) { if (message) historyWarnings.add(message) }
+    async function device() {
+      if (!history) return undefined
+      return deviceRequest ??= history.device().then(result => { historyWarn(result.warning); return result.device }, () => {
+        historyWarn('本机设备标识不可用，同步历史未保存。'); return undefined
+      })
+    }
+    async function finish<T extends { summary: string }>(result: T, failed = false): Promise<T> {
+      if (history && started && (attemptedChanges || credentialAttempted || failed)) {
+        try {
+          const source = await device()
+          if (source) {
+            const success = !failed && completed.length === attemptedChanges && (!credentialAttempted || credentialApplied)
+            const record = makeHistoryRecord(source, { direction, channel,
+              result: success ? 'success' : completed.length || credentialApplied ? 'partial' : 'failed',
+              changes: completed, attemptedChanges, credentials: appliedCounts })
+            historyWarn((await history.append(historyScope, record)).warning)
+          }
+        } catch { historyWarn('本机同步历史未保存；已写入的配置和凭据不受影响。') }
+      }
+      return historyWarnings.size ? { ...result, summary: [result.summary, ...historyWarnings].join('\n') } : result
+    }
     try {
       checkActive?.()
       const rawLocal = access.read()
@@ -396,6 +433,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       const remote = await transport.read()
       signal?.throwIfAborted()
       const decoded = remote ? decodeSnapshot(remote.bytes, key) : undefined
+      historyWarn(decoded?.historyWarning)
       const rawRemote = decoded?.entries ?? new Map<string, PatchConfig>()
       const saved = filterAll(rawRemote, filter)
       const retained = filterAll(rawRemote, retainRemote)
@@ -424,6 +462,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       }
       // 在写入配置前将本轮计划改动的键记为未知；崩溃或保存新基准失败，重启也不会借旧值做推断。
       const prepare = async (changes: readonly EntryChange[]) => {
+        attemptedChanges = changes.length
         signal?.throwIfAborted()
         checkActive?.()
         for (const { id, path } of changes) baselineEntry(baseline, id).values.set(pathKey(path), false)
@@ -437,7 +476,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         observeBaseline(baseline, currentLocal, currentRemote, left, right,
           [...excludedPaths(currentLocal, left), ...excludedPaths(currentRemote, right)], digest)
       }
-      const onPull = async (id: string, next: PatchConfig) => {
+      const onPull = async (id: string, next: PatchConfig, changes: readonly EntryChange[]) => {
+        completed.push(...changes.map(change => ({ ...change, direction: 'pull' as const })))
         currentLocal.set(id, next)
         observe()
         await persist()
@@ -458,10 +498,16 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         if (entries.length) await options.backup?.({ direction, target: 'local-config',
           changed: changes.filter(change => rawLocal.has(change.id)).length, entries })
       }
-      const commitRemote = async (next: Map<string, PatchConfig>, changes: readonly EntryChange[], saved: SnapshotCredentials, credentialCount = 0) => {
+      const commitRemote = async (next: Map<string, PatchConfig>, changes: readonly EntryChange[], saved: SnapshotCredentials,
+        credentialCount = 0, counts?: HistoryRecordInput['credentials']) => {
         const before = remote?.bytes ?? null
         requireFileVersion(remote)
-        const bytes = encodeSnapshot({ entries: next, credentials: saved }, key)
+        const source = await device()
+        const remoteChanges = changes.map(change => ({ ...change, direction: 'push' as const }))
+        const remoteHistory = source ? appendHistory(decoded?.history ?? [], makeHistoryRecord(source, {
+          direction: 'push', channel, result: 'success', changes: remoteChanges, credentials: counts, attemptedChanges: changes.length,
+        })) : decoded?.history
+        const bytes = encodeSnapshot({ entries: next, credentials: saved, history: remoteHistory }, key, historyWarn)
         await options.backup?.({ direction, target: 'remote', changed: changes.length + credentialCount,
           before, after: bytes })
         signal?.throwIfAborted()
@@ -471,6 +517,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           throw new SyncError('本机配置已变化。请重新预览。')
         }
         await transport.write(bytes, remote)
+        completed.push(...remoteChanges)
+        if (credentialCount) { credentialApplied = true; appliedCounts = counts }
       }
       if (direction === 'resolve') {
         const { push, pull } = conflictPlan!.resolve(options.choices)
@@ -486,6 +534,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           return { summary: lines.filter(Boolean).join('\n'), changed: names, applied: [], confirmation: token }
         }
         if (confirmation !== token) throw new SyncError('本机配置或远端文件已变化。请重新读取差异并预览。')
+        started = true
         if (push.length) requireFileVersion(remote)
         checkActive?.()
         observe()
@@ -495,7 +544,10 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           const outcome = await applyPull(pull, rawLocal, onPull, beforeLocal, signal, checkActive)
           applied.push(...outcome.applied)
           if (outcome.failure || outcome.skipped.length) {
-            return { changed: names, applied, summary: `逐项同步下载未完成，未执行上传。已应用 ${applied.length} 项。${outcome.failure?.reason ?? '请重新读取差异。'}${warning}` }
+            if (!push.length && applied.length === names.length && outcome.failure) {
+              return await finish({ changed: names, applied, summary: `已下载 ${applied.length} 项配置。${outcome.failure.reason ?? '保存同步基准失败。'}${warning}` })
+            }
+            return await finish({ changed: names, applied, summary: `逐项同步下载未完成，未执行上传。已应用 ${applied.length} 项。${outcome.failure?.reason ?? '请重新读取差异。'}${warning}` }, true)
           }
         }
         if (push.length) {
@@ -505,12 +557,14 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
             const merged = mergeChanges(retained, push)
             await commitRemote(merged, push, savedCredentials)
             applied.push(...push.map(changeId))
-            await onPush(merged)
+            try { await onPush(merged) } catch (error) {
+              return await finish({ changed: names, applied, summary: `已上传 ${push.length} 项、下载 ${pull.length} 项配置。${error instanceof SyncError ? error.message : '保存同步基准失败。'}${warning}` })
+            }
           } catch (error) {
-            return { changed: names, applied, summary: `逐项同步上传未完成。已确认应用 ${applied.length} 项。${error instanceof SyncError ? error.message : '请重新读取差异。'}${warning}` }
+            return await finish({ changed: names, applied, summary: `逐项同步上传未完成。已确认应用 ${applied.length} 项。${error instanceof SyncError ? error.message : '请重新读取差异。'}${warning}` }, true)
           }
         }
-        return { changed: names, applied, summary: `已上传 ${push.length} 项、下载 ${pull.length} 项配置。${warning}` }
+        return await finish({ changed: names, applied, summary: `已上传 ${push.length} 项、下载 ${pull.length} 项配置。${warning}` })
       }
       if (direction === 'auto') {
         if (!remote) return { summary: warning + '远端还没有配置快照。请先在一台设备上传。', changed: [], applied: [] }
@@ -521,7 +575,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         const note = pending.length
           ? `另有 ${pending.length} 项凭据有变化，凭据只随手动同步搬运，请在同步范围里处理。`
           : ''
-        return { summary: result.summary + warning + note, ...pending.length ? { credentialsPending: pending } : {} }
+        return await finish({ summary: result.summary + warning + note, ...pending.length ? { credentialsPending: pending } : {} })
       }
       const changes = protectedChanges(direction === 'push' ? planManual(saved, local, rawLocal) : planManual(local, saved, rawRemote), excluded)
       const names = changes.map(changeId)
@@ -545,7 +599,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         if (confirmation) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
         // 无配置、凭据写入，但可以记录两端已经相同的键，供下次自动检查使用。
         if (remote) { observe(); await prepare([]) }
-        return { summary: ['没有需要同步的内容。', keptText, warning].filter(Boolean).join('\n'), changed: [], applied: [] }
+        return { summary: ['没有需要同步的内容。', keptText, warning, ...historyWarnings].filter(Boolean).join('\n'), changed: [], applied: [] }
       }
       if (!confirmation) {
         const action = direction === 'push' ? '上传到远端' : '从远端写到本机'
@@ -553,7 +607,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         const configLine = changes.length
           ? `将${action} ${changes.length} 项配置，涉及 ${entryCount(changes)} 个条目。${removed ? `其中 ${removed} 项将被删除。` : ''}`
           : '没有需要同步的配置。'
-        const parts = [configLine, ...changes.length ? summarize(changes) : [], keptText, warning,
+        const parts = [configLine, ...changes.length ? summarize(changes) : [], keptText, warning, ...historyWarnings,
           ...credentialWork ? credentialText : []]
         parts.push('请确认后再应用。')
         return {
@@ -565,6 +619,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       }
       const expected = combinedConfirmation(token, credentialConfirmation)
       if (confirmation !== expected) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
+      started = true
+      credentialAttempted = credentialWork
       checkActive?.()
       observe()
       await prepare(changes)
@@ -573,6 +629,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       // 确认之后才真的动手：下载方向在这里写本机凭据文件，上传方向下面统一写快照。
       const appliedPlan = credentials === undefined || !credentialWork ? null : await credentials({ direction, signal, dryRun: false,
         saved: savedCredentials, expectedRevision: credentialPlan?.revision })
+      if (credentialWork && !appliedPlan?.edited) throw new SyncError('本机凭据已变化。请重新预览。')
+      if (direction === 'pull' && appliedPlan?.edited) { credentialApplied = true; appliedCounts = appliedPlan.counts }
       if (direction === 'push') {
         requireFileVersion(remote)
         const merged = mergeChanges(retained, changes)
@@ -581,22 +639,24 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           signal?.throwIfAborted()
           checkActive?.()
           await commitRemote(merged, changes, appliedPlan?.saved ?? savedCredentials,
-            appliedPlan?.counts ? appliedPlan.counts.added + appliedPlan.counts.replaced : Number(credentialWork))
+            appliedPlan?.counts ? appliedPlan.counts.added + appliedPlan.counts.replaced : Number(credentialWork), appliedPlan?.counts)
           try { await onPush(merged) } catch (error) {
-            return withCredentials({ summary: `已上传 ${names.length} 项配置。${error instanceof SyncError ? error.message : '保存同步基准失败。'}`,
-              changed: names, applied: names }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null)
+            return await finish(withCredentials({ summary: `已上传 ${names.length} 项配置。${error instanceof SyncError ? error.message : '保存同步基准失败。'}`,
+              changed: names, applied: names }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null))
           }
         }
-        return withCredentials({
+        return await finish(withCredentials({
           summary: (changes.length ? `已上传 ${names.length} 项配置。` : '没有需要同步的配置。') + warning,
           changed: names, applied: names,
-        }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null)
+        }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null))
       }
       const credentialPart = credentialWork
         ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark }
         : null
       if (changes.length) {
         const { applied, skipped, failure } = await applyPull(changes, rawLocal, onPull, beforeLocal, signal, checkActive)
+        const skippedIds = new Set(skipped)
+        attemptedChanges -= changes.filter(change => skippedIds.has(change.id)).length
         const skippedText = skipped.length
           ? `本机没有 ${skipped.length} 个条目，已跳过：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? ' 等' : ''}。`
           : ''
@@ -604,18 +664,21 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           const reason = failure.reason ?? 'DSH 拒绝了这个条目的写入。请检查插件版本与配置覆盖。'
           const done = applied.length ? `已保存：${applied.join('、')}。` : '尚未保存任何配置。'
           const credentialDone = credentialWork ? '凭据已经写入本机文件。' : ''
-          return withCredentials({ summary: `同步停在「${failure.id}」。${reason}${skippedText}${done}${credentialDone}${warning}`, changed: names, applied },
-            credentialPart)
+          return await finish(withCredentials({ summary: `同步停在「${failure.id}」。${reason}${skippedText}${done}${credentialDone}${warning}`, changed: names, applied },
+            credentialPart), completed.length !== attemptedChanges || (credentialAttempted && !credentialApplied))
         }
         // 跳过的条目这次本来就不写，不算进「要应用的配置」，页面按成功显示。
-        const skippedIds = new Set(skipped)
-        return withCredentials({
+        return await finish(withCredentials({
           summary: `已应用 ${applied.length} 项配置。${skippedText}${keptText}${warning}`,
           changed: changes.filter(change => !skippedIds.has(change.id)).map(changeId),
           applied,
-        }, credentialPart)
+        }, credentialPart))
       }
-      return withCredentials({ summary: '没有需要同步的配置。' + warning, changed: [], applied: [] }, credentialPart)
+      return await finish(withCredentials({ summary: '没有需要同步的配置。' + warning, changed: [], applied: [] }, credentialPart))
+    } catch (error) {
+      const tracked = await finish({ summary: error instanceof SyncError ? error.message : '同步未完成，请重新预览。' }, true)
+      if (error instanceof SyncError || historyWarnings.size) throw new SyncError(tracked.summary)
+      throw error
     } finally {
       busy.current = false
     }

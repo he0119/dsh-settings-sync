@@ -153,6 +153,18 @@ recent backups are kept, with a 16 MiB total limit and a 2 MiB per-record limit.
 needed to open backups encrypted with it. Recovery clears the automatic sync baseline; consider
 turning off automatic sync first.
 
+### Sync history
+
+"Sync history" in the plugin detail page shows local operations and uploads recorded in the
+encrypted remote snapshot separately. Records include time, device name, direction, result, and
+configuration keys actually added, changed, or deleted. Credentials are represented by counts only.
+The device uses a locally stored random identifier and the hostname. Local and remote history for
+each target are each limited to 100 recent records or 64 KiB. When snapshot space runs low, history
+is trimmed before configuration or credentials are affected. Older snapshots may not contain history,
+and older clients may discard remote history when uploading. Local history contains metadata only,
+never configuration values or credential names or contents. Failures to save history do not change
+the sync result and are reported.
+
 ## Development
 
 Use Node.js 24.22.3 and pnpm 12.23.0. Run `pnpm install` in the repository to install dependencies,

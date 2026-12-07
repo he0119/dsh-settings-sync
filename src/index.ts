@@ -10,6 +10,7 @@ import { createFileBaselineStore } from './baseline-store.ts'
 import { createBackupStore } from './backup-store.ts'
 import type { BackupInput, BackupList } from './backup-store.ts'
 import { createRestore } from './restore.ts'
+import { appendHistory, createHistoryStore, historyTarget, makeHistoryRecord } from './history.ts'
 import type { RestoreResult } from './restore.ts'
 import { MissingEntryError, SyncError } from './error.ts'
 import { createCredentialSync, credentialNames, readCredentialSource } from './credential-sync.ts'
@@ -17,9 +18,9 @@ import { isPrefix, localOnlyState, nodeId, parseRule } from './local-only.ts'
 import { deepEqual, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
 import type { PatchConfig } from './patch-view.ts'
 import { registerSyncRoute } from './web.ts'
-import type { ResolveRequest, RestoreRequest } from './web.ts'
+import type { ResolveRequest, RestoreRequest, HistoryList } from './web.ts'
 import type { ConflictDifference } from './conflict-plan.ts'
-import { decodeSnapshot, emptyCredentials, encryptionKey } from './snapshot.ts'
+import { decodeSnapshot, emptyCredentials, encodeSnapshot, encryptionKey } from './snapshot.ts'
 import type { SnapshotCredentials } from './snapshot.ts'
 import { createSync } from './sync.ts'
 import type { ManualSyncInput, ManualSyncResult, PatchAccess, ResolveSyncInput, SyncChannel, SyncInput } from './sync.ts'
@@ -32,6 +33,7 @@ export const inject = ['settings', 'configEditor']
 
 type ProfileRow = ReturnType<Context['configEditor']['entries']>[number]
 type RestoreInput = { direction: 'restore'; confirmation?: string; action?: 'list'; backupId?: string }
+type HistoryInput = { direction: 'history'; confirmation?: undefined }
 
 export const Config = Schema.object({
   sync: Schema.object({
@@ -124,6 +126,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     ? join(dirname(documentPath), '.settings-sync-state') : undefined
   const sync = createSync(patchAccess(), busy, stateRoot === undefined ? undefined : createFileBaselineStore(join(stateRoot, 'baseline')))
   const backupStore = stateRoot === undefined ? undefined : createBackupStore(join(stateRoot, 'backups'))
+  const historyStore = stateRoot === undefined ? undefined : createHistoryStore(join(stateRoot, 'history'))
   const restore = createRestore(busy)
   const syncCredentials = createCredentialSync()
   const unload = new AbortController()
@@ -136,10 +139,11 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   function runSync(input: ManualSyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<ManualSyncResult>
   function runSync(input: ResolveSyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<ManualSyncResult | { differences: ConflictDifference[] }>
   function runSync(input: RestoreInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<RestoreResult | BackupList>
+  function runSync(input: HistoryInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<HistoryList>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly: true): Promise<ScopeListResult>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<{ summary: string }>
-  async function runSync(input: SyncInput | RestoreInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false)
-    : Promise<ManualSyncResult | { summary: string } | ScopeListResult | { differences: ConflictDifference[] } | RestoreResult | BackupList> {
+  async function runSync(input: SyncInput | RestoreInput | HistoryInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false)
+    : Promise<ManualSyncResult | { summary: string } | ScopeListResult | { differences: ConflictDifference[] } | RestoreResult | BackupList | HistoryList> {
     const { direction, confirmation } = input
     const { url: configuredUrl, username: configuredUsername, passwordRef, keyEnv, localOnly } = config.sync
     const ref = passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
@@ -225,21 +229,55 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     const transport = webdav(url, { username, password, signal, directory })
     const backupScope = JSON.stringify([url.href, username])
     const saveBackup = backupStore ? async (input: BackupInput) => { await backupStore.save(key, backupScope, input) } : undefined
+    const historyScope = historyTarget(url.href, username, key)
+    if (direction === 'history') {
+      const local = await historyStore?.read(historyScope)
+      try {
+        const snapshot = await transport.read()
+        const contents = snapshot ? decodeSnapshot(snapshot.bytes, key) : undefined
+        return { local: local?.records ?? [], remote: contents?.history ?? [],
+          warning: [local?.warning, contents?.historyWarning].filter(Boolean).join('\n') || undefined }
+      } catch {
+        return { local: local?.records ?? [], remote: [], warning: [local?.warning, '无法读取远端同步历史，请检查连接和密钥。'].filter(Boolean).join('\n') }
+      }
+    }
     if (direction === 'restore') {
       if (!backupStore) throw new SyncError('本机备份存储不可用。')
       if (input.action === 'list') return backupStore.list(key, backupScope)
       if (!input.backupId) throw new SyncError('请选择要恢复的备份。')
       const state = localOnlyState(localOnly.get())
-      return restore({ backupId: input.backupId, confirmation, key, scope: backupScope, store: backupStore,
+      const identity = confirmation ? await historyStore?.device() : undefined
+      const warnings = new Set<string>()
+      const warn = (text: string | undefined) => { if (text) warnings.add(text) }
+      warn(identity?.warning)
+      const result = await restore({ backupId: input.backupId, confirmation, key, scope: backupScope, store: backupStore,
         access: patchAccess(), transport, filter: makeFilter(secrets), isProtected: makeProtection(secrets, localOnly.get()),
         credentialInScope: name => credentialInScope(state, name), credentialFilename: credentialStore,
-        signal, checkActive, beforeWrite: sync.invalidateBaseline })
+        signal, checkActive, beforeWrite: sync.invalidateBaseline,
+        decorateRemote: ({ before, after, changes, credentialCount }) => {
+          warn(before.historyWarning)
+          const remoteHistory = identity?.device ? appendHistory(before.history ?? [], makeHistoryRecord(identity.device, {
+            direction: 'restore', result: 'success', channel, changes, attemptedChanges: changes.length,
+            restoredCredentials: credentialCount || undefined,
+          })) : before.history
+          return encodeSnapshot({ entries: after.entries, credentials: after.credentials, history: remoteHistory }, key, warn)
+        },
+        onRestored: async (outcome, changes) => {
+          if (!identity?.device || !historyStore || (!outcome.changed.length && !outcome.failed)) return
+          const restoredCredentials = outcome.appliedCount - changes.length
+          const record = makeHistoryRecord(identity.device, { direction: 'restore', channel,
+            result: outcome.failed ? outcome.appliedCount ? 'partial' : 'failed' : 'success',
+            changes, attemptedChanges: outcome.changed.filter(name => name !== '凭据文件').length,
+            restoredCredentials: restoredCredentials || undefined })
+          warn((await historyStore.append(historyScope, record)).warning)
+        } })
+      return warnings.size ? { ...result, summary: [result.summary, ...warnings].join('\n') } : result
     }
     if (direction === 'resolve') {
       return sync({ ...input, direction, url: url.href, username, transport,
         key, access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(secrets), baselineFilterIdentity,
         isProtected: makeProtection(secrets, localOnly.get()), retainRemote: (value, id) => visibleConfig(value, id, secrets),
-        signal, channel, checkActive, backup: saveBackup })
+        signal, channel, checkActive, backup: saveBackup, history: historyStore })
     }
     /** 这会儿在同步范围里的凭据名字；统一同步只搬这些。 */
     const scopedNames = (saved: SnapshotCredentials) => {
@@ -262,7 +300,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       transport, key,
       access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(secrets), baselineFilterIdentity,
       retainRemote: (value, id) => visibleConfig(value, id, secrets),
-      signal, channel, checkActive, backup: saveBackup,
+      signal, channel, checkActive, backup: saveBackup, history: historyStore,
       ...manual && credentialStore
         ? { credentials: async ({ direction: runDirection, signal: runSignal, dryRun, saved, expectedRevision }) => {
           const names = await readSource(runDirection, saved)
@@ -302,7 +340,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true),
      signal => runSync({ direction: 'push', scope: 'settings' }, signal, 'web', true),
       (input: ResolveRequest, signal) => runSync({ direction: 'resolve', ...input }, signal, 'web'),
-      (input: RestoreRequest, signal) => runSync({ direction: 'restore', ...input }, signal, 'web')), 'settings sync web route')
+       (input: RestoreRequest, signal) => runSync({ direction: 'restore', ...input }, signal, 'web'),
+       signal => runSync({ direction: 'history' }, signal, 'web')), 'settings sync web route')
   })
   ctx.effect(() => {
     const timer = setInterval(async () => {
