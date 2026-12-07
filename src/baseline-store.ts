@@ -1,7 +1,7 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
-import { constants } from 'node:fs'
-import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { createHmac, timingSafeEqual } from 'node:crypto'
+import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
+import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import { z } from 'zod'
 import { SyncError } from './error.ts'
 import type { PatchValue } from './patch-view.ts'
 import type { SnapshotKey } from './snapshot.ts'
@@ -25,6 +25,20 @@ const VERSION = 1
 const HEX = /^[0-9a-f]{64}$/
 const MAX_BYTES = 32 * 1024 * 1024
 export const EMPTY_BASELINE = JSON.stringify({ version: VERSION, empty: true })
+
+const baselineGlobalSchema = z.object({
+  document: z.string().refine(document => Buffer.byteLength(document) <= MAX_BYTES).nullable(),
+}).strict()
+
+/** 基准只保存在官方存储的本机记录中，不属于配置补丁。 */
+export function baselineDomainSpec(name: string) {
+  return defineDomain({
+    name,
+    version: 1,
+    global: { schema: baselineGlobalSchema, initial: { document: null } },
+    tables: {},
+  })
+}
 
 /** 对象键顺序不影响比较；数组的顺序和 JSON 值的类型仍然有意义。 */
 export function canonicalJson(value: unknown): string {
@@ -90,82 +104,23 @@ export function decodeBaseline(document: string | null, key: SnapshotKey, scope:
   } catch { return { baseline: empty(), invalid: true } }
 }
 
-function missing(error: unknown) {
-  return (error as NodeJS.ErrnoException).code === 'ENOENT'
-}
-
-function checkPrivate(stat: { mode: number; uid: number }) {
-  if (process.platform !== 'win32' && ((stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid()))) {
-    throw new Error('state permissions')
-  }
-}
-
-/** 目录须是本插件独占的私有状态目录，文件固定为 baseline.json，不存到补丁或快照中。 */
-export function createFileBaselineStore(directory: string): BaselineStore {
-  const filename = join(directory, 'baseline.json')
-  async function checkDirectoryAt(path: string, create: boolean) {
-    if (create) {
-      try { await mkdir(path, { mode: 0o700 }) } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      }
-    }
-    const stat = await lstat(path)
-    if (!stat.isDirectory()) throw new Error('not a state directory')
-    checkPrivate(stat)
-  }
-  async function checkDirectory(create: boolean) {
-    // 这两层是本插件的私有状态目录，不能经过符号链接，也不把权限宽松的目录当作自己的。
-    await checkDirectoryAt(dirname(directory), create)
-    await checkDirectoryAt(directory, create)
-  }
+/** 真实存储故障与空基准不同：读取或保存失败时都必须停止本轮同步。 */
+export function createDomainBaselineStore(domain: Domain<ReturnType<typeof baselineDomainSpec>>): BaselineStore {
   return {
     async read() {
       try {
-        await checkDirectory(false)
-        const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-        try {
-          const stat = await file.stat()
-          if (!stat.isFile()) throw new Error('not a state file')
-          checkPrivate(stat)
-          if (stat.size > MAX_BYTES) return '' // 过大的文档和损坏文档一样处理。
-          const chunks: Buffer[] = []
-          let total = 0
-          for (;;) {
-            const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_BYTES + 1 - total))
-            const { bytesRead } = await file.read(chunk)
-            if (!bytesRead) break
-            total += bytesRead
-            if (total > MAX_BYTES) return ''
-            chunks.push(chunk.subarray(0, bytesRead))
-          }
-          return Buffer.concat(chunks, total).toString('utf8')
-        } finally { await file.close() }
-      } catch (error) {
-        if (missing(error)) return null
-        throw new SyncError('读取自动同步基准失败。本轮未同步，请检查本机状态目录和文件权限。')
+        return baselineGlobalSchema.parse(domain.global.get()).document
+      } catch {
+        throw new SyncError('读取自动同步基准失败。本轮未同步，请检查本机存储服务。')
       }
     },
     async write(document) {
-      const temporary = join(directory, `baseline-${randomUUID()}.tmp`)
-      let created = false
       try {
-        if (Buffer.byteLength(document) > MAX_BYTES) throw new Error('state too large')
-        await checkDirectory(true)
-        const file = await open(temporary, 'wx', 0o600)
-        created = true
-        try {
-          await file.writeFile(document, 'utf8')
-          await file.sync()
-        } finally { await file.close() }
-        await rename(temporary, filename)
-        created = false
-        if (process.platform !== 'win32') {
-          const dir = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
-          try { await dir.sync() } finally { await dir.close() }
-        }
+        // 官方服务在打开记录时校验；写入前也校验，避免过大的文档持久化后无法再次打开。
+        await domain.global.set(baselineGlobalSchema.parse({ document }))
       } catch {
-        throw new SyncError('保存自动同步基准失败，请检查本机状态目录和文件权限。')
-      } finally { if (created) await unlink(temporary).catch(() => {}) }
+        throw new SyncError('保存自动同步基准失败，请检查本机存储服务。')
+      }
     },
   }
 }

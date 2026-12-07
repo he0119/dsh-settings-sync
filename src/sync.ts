@@ -267,7 +267,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
   const store: BaselineStore = baselineStore ?? { read: async () => memory, write: async value => { memory = value } }
   async function save(document: string) {
     try { await store.write(document) } catch {
-      throw new SyncError('保存自动同步基准失败，本轮已停止。已经写入的配置保持原状；请检查本机状态目录和文件权限。')
+      throw new SyncError('保存自动同步基准失败，本轮已停止。已经写入的配置保持原状；请检查本机存储服务。')
     }
   }
   /** 恢复配置前由调用方在同一把同步锁内清除基准，失败时不得继续恢复。 */
@@ -445,7 +445,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       const scope = baselineScope(key, url, username, localOnly, baselineFilterIdentity)
       let document: string | null
       try { document = await store.read() } catch {
-        throw new SyncError('读取自动同步基准失败。本轮未同步，请检查本机状态目录和文件权限。')
+        throw new SyncError('读取自动同步基准失败。本轮未同步，请检查本机存储服务。')
       }
       const { baseline, invalid } = decodeBaseline(document, key, scope)
       const warning = invalid ? '本机自动同步基准已损坏或格式过旧，未确认的差异需要手动确认。' : ''

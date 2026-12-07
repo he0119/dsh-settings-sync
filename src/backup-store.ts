@@ -1,9 +1,7 @@
-import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
+import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes } from 'node:crypto'
-import { constants } from 'node:fs'
-import type { Stats } from 'node:fs'
-import { lstat, mkdir, open, readdir, unlink } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { z } from 'zod'
 import { SyncError } from './error.ts'
 import { MAX_SNAPSHOT_BYTES } from './snapshot.ts'
 import type { PatchConfig, SnapshotKey } from './snapshot.ts'
@@ -47,7 +45,7 @@ export interface BackupStore {
   read(key: SnapshotKey, scope: string, id: string): Promise<BackupRecord>
 }
 
-/** 所有目标和密钥共用上限，换同步目标或密钥也不会让目录无限增长。 */
+/** 所有目标和密钥共用上限，换同步目标或密钥也不会让备份无限增长。 */
 export const MAX_BACKUP_RECORDS = 20
 export const MAX_BACKUP_BYTES = 2 * 1024 * 1024
 export const MAX_BACKUP_TOTAL_BYTES = 16 * 1024 * 1024
@@ -58,14 +56,11 @@ const IV_BYTES = 12
 const AUTH_TAG_BYTES = 16
 const PREFIX_BYTES = MAGIC.length + KEY_TAG_BYTES + IV_BYTES + AUTH_TAG_BYTES
 const ID = /^[0-9a-f]{32}$/
-const FILENAME = /^([0-9a-f]{64})-([0-9a-f]{32})\.backup$/
-const TEMP_FILENAME = /^[0-9a-f]{64}-[0-9a-f]{32}\.backup\.[0-9a-f]{12}\.tmp$/
 const ENTRY_ID = /^[A-Za-z0-9_@][A-Za-z0-9_@/.-]{0,99}$/
 const UTF8 = new TextDecoder('utf-8', { fatal: true })
-const PATH_ERROR = '本机备份路径不能使用符号链接，且必须由当前用户独占。请检查备份目录和文件权限。'
-const IO_ERROR = '无法读取或保存本机备份。请检查备份目录、文件权限及剩余空间后重试。'
+const IO_ERROR = '无法读取或保存本机备份。请检查本机存储后端及剩余空间后重试。'
 const DATA_ERROR = '本机备份内容无效，无法安全保存或恢复。'
-const CORRUPT = '本机备份校验失败。文件可能已损坏，不能恢复。'
+const CORRUPT = '本机备份校验失败。备份可能已损坏，不能恢复。'
 const OLD_KEY = '本机备份使用了其他同步密钥，当前密钥无法打开。'
 const TOO_LARGE = '单条本机备份超过 2 MiB。'
 const NOT_FOUND = '找不到此同步目标下的本机备份，可能已被清理。请重新查看备份列表。'
@@ -76,7 +71,7 @@ function keyContext(key: SnapshotKey, scope: string): KeyContext {
   if (!Buffer.isBuffer(key) || key.length !== 32 || typeof scope !== 'string' || !scope || Buffer.byteLength(scope) > 16 * 1024) {
     throw new SyncError('本机备份的同步目标或密钥无效。')
   }
-  // 文件名只有目标指纹和随机 ID。备份密钥与原快照密钥用途隔离，每个同步目标也使用不同的备份密钥。
+  // 存储中的记录索引只有目标指纹和随机 ID。备份密钥与原快照密钥用途隔离，每个同步目标也使用不同的备份密钥。
   const digest = createHash('sha256').update(scope).digest()
   const derived = Buffer.from(hkdfSync('sha256', key, digest, MAGIC, 32))
   const tag = createHmac('sha256', derived).update('backup-key-id').digest().subarray(0, KEY_TAG_BYTES)
@@ -84,7 +79,7 @@ function keyContext(key: SnapshotKey, scope: string): KeyContext {
 }
 
 function aad(context: KeyContext, id: string) {
-  // 认证目标、文件 ID 和密钥指纹，拷贝到其他目标或改名不能绕过校验。
+  // 认证目标、备份 ID 和密钥指纹，拷贝到其他目标或更换 ID 不能绕过校验。
   return Buffer.concat([MAGIC, context.tag, Buffer.from(context.scope, 'hex'), Buffer.from(id, 'hex')])
 }
 
@@ -217,111 +212,57 @@ function unseal(data: Buffer, context: KeyContext, id: string): BackupRecord | u
   }
 }
 
-async function statIfPresent(filename: string) {
-  try { return await lstat(filename) } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
+/** base64 表示的原加密字节数；容量上限不计编码后的额外字符。 */
+function sealedBytes(sealed: string) {
+  return sealed.length * 3 / 4 - (sealed.endsWith('==') ? 2 : sealed.endsWith('=') ? 1 : 0)
 }
 
-function ownerOnly(stat: Stats) {
-  return process.platform === 'win32' || ((stat.mode & 0o077) === 0 && stat.uid === process.getuid?.())
+/** 存储只包含密文、随机 ID 和目标指纹；数组顺序用于清理最早保存的记录。 */
+const storedRecordSchema = z.strictObject({
+  id: z.string().length(32).regex(ID),
+  scope: z.string().length(64).regex(/^[0-9a-f]{64}$/),
+  sealed: z.string().refine(value => {
+    if (value.length > Math.ceil(MAX_BACKUP_BYTES / 3) * 4) return false
+    const bytes = Buffer.from(value, 'base64')
+    return bytes.length > PREFIX_BYTES && bytes.length <= MAX_BACKUP_BYTES &&
+      bytes.subarray(0, MAGIC.length).equals(MAGIC) && bytes.toString('base64') === value
+  }),
+})
+type StoredRecord = z.infer<typeof storedRecordSchema>
+
+const backupSchema = z.strictObject({
+  records: z.array(storedRecordSchema).max(MAX_BACKUP_RECORDS),
+}).refine(({ records }) => new Set(records.map(record => record.id)).size === records.length &&
+  records.reduce((total, record) => total + sealedBytes(record.sealed), 0) <= MAX_BACKUP_TOTAL_BYTES)
+
+export function backupDomainSpec(name: string) {
+  return defineDomain({ name, version: 1, tables: {}, global: {
+    schema: backupSchema, initial: { records: [] as StoredRecord[] },
+  } })
 }
 
-function privateFile(stat: Stats) {
-  if (!stat.isFile() || stat.nlink !== 1 || !ownerOnly(stat)) throw new SyncError(PATH_ERROR)
+type BackupDomain = Domain<ReturnType<typeof backupDomainSpec>>
+// 官方 global.set 串行持久化单次写入；此处还要串行读、追加、裁剪这整个过程。
+// 同一个领域句柄创建多个备份适配器时也共用队列。
+const pending = new WeakMap<BackupDomain, Promise<void>>()
+
+function queued<T>(domain: BackupDomain, operation: () => Promise<T>): Promise<T> {
+  const result = (pending.get(domain) ?? Promise.resolve()).then(operation)
+  pending.set(domain, result.then(() => {}, () => {}))
+  return result
 }
 
-/** 逐层创建缺失的目录，拒绝目录路径上的符号链接。只检查专用备份目录的独占权限。 */
-async function prepareDirectory(directory: string, create: boolean) {
-  const parents: string[] = []
-  for (let path = directory; dirname(path) !== path; path = dirname(path)) parents.push(path)
-  if (!parents.length) throw new SyncError(PATH_ERROR)
-  for (const path of parents.reverse()) {
-    let stat = await statIfPresent(path)
-    if (!stat) {
-      if (!create) return false
-      try { await mkdir(path, { mode: 0o700 }) } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      }
-      stat = await lstat(path)
-    }
-    if (!stat.isDirectory() || path === directory && !ownerOnly(stat)) throw new SyncError(PATH_ERROR)
-  }
-  return true
-}
-
-interface DiskRecord { filename: string; id: string; scope: string; stat: Stats }
-
-async function scan(directory: string): Promise<DiskRecord[]> {
-  const records: DiskRecord[] = []
-  for (const name of await readdir(directory)) {
-    const match = FILENAME.exec(name)
-    if (!match) continue
-    const filename = join(directory, name)
-    const stat = await lstat(filename)
-    privateFile(stat)
-    if (stat.size > MAX_BACKUP_BYTES) throw new SyncError(TOO_LARGE)
-    records.push({ filename, scope: match[1], id: match[2], stat })
-  }
-  return records.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || b.id.localeCompare(a.id))
-}
-
-async function readBounded(filename: string, previous?: Stats) {
-  const before = previous ?? await statIfPresent(filename)
-  if (!before) throw new SyncError(NOT_FOUND)
-  privateFile(before)
-  if (before.size > MAX_BACKUP_BYTES) throw new SyncError(TOO_LARGE)
-  // 不跟随 lstat 之后被换进来的符号链接，也不会因为误开管道而卡住。
-  const file = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
-  try {
-    const stat = await file.stat()
-    privateFile(stat)
-    if (stat.dev !== before.dev || stat.ino !== before.ino) throw new SyncError(PATH_ERROR)
-    if (stat.size > MAX_BACKUP_BYTES) throw new SyncError(TOO_LARGE)
-    const buffer = Buffer.alloc(MAX_BACKUP_BYTES + 1)
-    let length = 0
-    while (length < buffer.length) {
-      const { bytesRead } = await file.read(buffer, length, buffer.length - length, length)
-      if (!bytesRead) break
-      length += bytesRead
-    }
-    if (length > MAX_BACKUP_BYTES) throw new SyncError(TOO_LARGE)
-    return buffer.subarray(0, length)
-  } finally { await file.close() }
-}
-
-/** 只清理由原子写产生的临时文件；此刻持有目录写锁，不会有另一轮正在写它。 */
-async function removeTemps(directory: string) {
-  for (const name of await readdir(directory)) {
-    if (!TEMP_FILENAME.test(name)) continue
-    const filename = join(directory, name)
-    privateFile(await lstat(filename))
-    await unlink(filename)
-  }
-}
-
-/** 本机独立存储。调用方必须等待 save 成功再写入真正的同步目标。 */
-export function createBackupStore(rawDirectory: string): BackupStore {
-  const directory = resolve(rawDirectory)
-  const lock = join(directory, 'store')
-  const filenameOf = (scope: string, id: string) => join(directory, `${scope}-${id}.backup`)
-
-  async function locked<T>(create: boolean, absent: () => T, operation: () => Promise<T>): Promise<T> {
+/** 调用方必须等待 save 成功再写入真正的同步目标。 */
+export function createBackupStore(domain: BackupDomain): BackupStore {
+  function load(): StoredRecord[] {
     try {
-      if (!await prepareDirectory(directory, create)) return absent()
-      const existing = await statIfPresent(`${lock}.lock`)
-      if (existing) {
-        privateFile(existing)
-        if (existing.size > 64) throw new SyncError(PATH_ERROR)
-      }
-      return await withFileLock(lock, async () => {
-        if (!await prepareDirectory(directory, false)) throw new SyncError(PATH_ERROR)
-        return await operation()
-      })
-    } catch (error) {
-      if (error instanceof SyncError) throw error
-      throw new SyncError(IO_ERROR)
-    }
+      // 官方领域在打开时校验数据，但 global.set 不校验；读取再检查一次，不接受损坏的状态。
+      return backupSchema.parse(domain.global.get()).records
+    } catch { throw new SyncError(IO_ERROR) }
+  }
+
+  function decode(record: StoredRecord, context: KeyContext) {
+    return unseal(Buffer.from(record.sealed, 'base64'), context, record.id)
   }
 
   return {
@@ -339,43 +280,44 @@ export function createBackupStore(rawDirectory: string): BackupStore {
         if (error instanceof SyncError) throw error
         throw new SyncError(DATA_ERROR)
       }
-      return locked(true, () => { throw new SyncError(IO_ERROR) }, async () => {
-        await removeTemps(directory)
-        const records = await scan(directory)
-        const filename = filenameOf(context.scope, id)
-        if (await statIfPresent(filename)) throw new SyncError(IO_ERROR)
-        // 先落盘新备份，避免空间不足或写入失败时先删掉旧备份；随后只逐条清理最旧的备份。
-        await writeFileAtomic(filename, sealed, { mode: 0o600, dirMode: 0o700 })
-        let total = sealed.length + records.reduce((sum, record) => sum + record.stat.size, 0)
-        while (records.length + 1 > MAX_BACKUP_RECORDS || total > MAX_BACKUP_TOTAL_BYTES) {
-          const oldest = records.pop()!
-          await unlink(oldest.filename)
-          total -= oldest.stat.size
+      return queued(domain, async () => {
+        const records = load()
+        if (records.some(record => record.id === id)) throw new SyncError(IO_ERROR)
+        // 同目标、同密钥的已存记录若认证失败，不允许保存新记录覆盖证据。
+        for (const record of records) if (record.scope === context.scope) decode(record, context)
+        let total = sealed.length + records.reduce((sum, record) => sum + sealedBytes(record.sealed), 0)
+        records.push({ id, scope: context.scope, sealed: sealed.toString('base64') })
+        while (records.length > MAX_BACKUP_RECORDS || total > MAX_BACKUP_TOTAL_BYTES) {
+          total -= sealedBytes(records.shift()!.sealed)
         }
+        // 一次写入同时追加与裁剪，后端确认持久后才返回成功，不先删旧记录。
+        try { await domain.global.set({ records }) } catch { throw new SyncError(IO_ERROR) }
         return info
       })
     },
     async list(key, scope) {
       const context = keyContext(key, scope)
-      return locked<BackupList>(false, () => ({ backups: [], unavailable: 0 }), async () => {
+      return queued<BackupList>(domain, async () => {
         const backups: BackupMetadata[] = []
         let unavailable = 0
-        for (const record of await scan(directory)) {
+        for (const record of load().reverse()) {
           if (record.scope !== context.scope) continue
-          const data = unseal(await readBounded(record.filename, record.stat), context, record.id)
+          const data = decode(record, context)
           if (data) backups.push(metadata(data))
           else unavailable++
         }
-        // 先按认证过的记录时间排序，同一毫秒的记录仍保持落盘顺序。
+        // 只按认证过的记录时间排序，同一毫秒的记录保持保存顺序（最新在前）。
         backups.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         return { backups, unavailable }
       })
     },
     async read(key, scope, id) {
-      if (typeof id !== 'string' || !ID.test(id)) throw new SyncError('本机备份 ID 无效。')
+      if (typeof id !== 'string' || id.length !== 32 || !ID.test(id)) throw new SyncError('本机备份 ID 无效。')
       const context = keyContext(key, scope)
-      return locked(false, () => { throw new SyncError(NOT_FOUND) }, async () => {
-        const record = unseal(await readBounded(filenameOf(context.scope, id)), context, id)
+      return queued(domain, async () => {
+        const stored = load().find(record => record.scope === context.scope && record.id === id)
+        if (!stored) throw new SyncError(NOT_FOUND)
+        const record = decode(stored, context)
         if (!record) throw new SyncError(OLD_KEY)
         return record
       })

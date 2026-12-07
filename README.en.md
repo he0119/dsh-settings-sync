@@ -9,6 +9,8 @@ snapshot encrypted with AES-256-GCM, and the web UI previews changes before you 
 ## Install
 
 Requires DSH `0.2.3-alpha.3` or newer; install it on both devices.
+The official `storageDomain` service must be enabled (included in the default base composition);
+custom compositions must provide it too.
 
 ```sh
 npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
@@ -148,8 +150,8 @@ be safely previewed prevent recovery. The first upload has no previous snapshot 
 recovery does not delete the entire remote file. A first-created credentials file is restored to an
 empty credentials document.
 
-Backups use the sync key and stay in a private directory beside the local profile patch. Up to 20
-recent backups are kept, with a 16 MiB total limit and a 2 MiB per-record limit. An older key is
+Backups use the sync key and stay in the local official domain storage. Up to 20 recent backups
+are kept, with a 16 MiB total limit (encrypted bytes) and a 2 MiB per-record limit. An older key is
 needed to open backups encrypted with it. Recovery clears the automatic sync baseline; consider
 turning off automatic sync first.
 
@@ -164,6 +166,18 @@ is trimmed before configuration or credentials are affected. Older snapshots may
 and older clients may discard remote history when uploading. Local history contains metadata only,
 never configuration values or credential names or contents. Failures to save history do not change
 the sync result and are reported.
+
+### Local state storage
+
+The baseline, backups, device identity and history use DSH's official `storageDomain` service.
+The domains are independent and isolated by a digest of the profile configuration path. With
+the default JSON backend, DSH stores them under `${DSH_HOME}/storages/` (`~/.dsh/storages/` if
+`DSH_HOME` is unset), as `settings_sync_baseline_<digest>.json`,
+`settings_sync_backups_<digest>.json` and `settings_sync_history_<digest>.json`. Another configured
+backend determines its own physical location. If the baseline or backups cannot be stored, the
+corresponding sync writes stop; unavailable history only produces a warning. A different profile
+path uses independent state and does not reuse the old baseline. The remote snapshot, local settings
+and credential formats remain unchanged.
 
 ## Development
 

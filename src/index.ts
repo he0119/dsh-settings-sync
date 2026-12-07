@@ -5,12 +5,10 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { credentialRef, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
 import { LocalCredentialProvider, resolveSpec } from '@deepseek-ai/dsh-credentials-local'
 import Schema from '@deepseek-ai/schemastery'
-import { dirname, isAbsolute, join } from 'node:path'
-import { createFileBaselineStore } from './baseline-store.ts'
-import { createBackupStore } from './backup-store.ts'
+import { createSyncStorage } from './storage.ts'
 import type { BackupInput, BackupList } from './backup-store.ts'
 import { createRestore } from './restore.ts'
-import { appendHistory, createHistoryStore, historyTarget, makeHistoryRecord } from './history.ts'
+import { appendHistory, historyTarget, makeHistoryRecord } from './history.ts'
 import type { RestoreResult } from './restore.ts'
 import { MissingEntryError, SyncError } from './error.ts'
 import { createCredentialSync, credentialNames, readCredentialSource } from './credential-sync.ts'
@@ -29,7 +27,7 @@ import { credentialInScope, scopeCredentialNames } from './sync-scope.ts'
 import { buildScopeList } from './scope-list.ts'
 import type { RemoteScope, ScopeListResult } from './scope-list.ts'
 
-export const inject = ['settings', 'configEditor']
+export const inject = ['settings', 'configEditor', 'storageDomain']
 
 type ProfileRow = ReturnType<Context['configEditor']['entries']>[number]
 type RestoreInput = { direction: 'restore'; confirmation?: string; action?: 'list'; backupId?: string }
@@ -121,15 +119,16 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
 
   // 整轮手动同步由外层配置同步锁保护；凭据在锁内运行，不能再次获取同一把锁。
   const busy = { current: false }
-  const documentPath = ctx.configEditor.documentPath
-  const stateRoot = typeof documentPath === 'string' && isAbsolute(documentPath)
-    ? join(dirname(documentPath), '.settings-sync-state') : undefined
-  const sync = createSync(patchAccess(), busy, stateRoot === undefined ? undefined : createFileBaselineStore(join(stateRoot, 'baseline')))
-  const backupStore = stateRoot === undefined ? undefined : createBackupStore(join(stateRoot, 'backups'))
-  const historyStore = stateRoot === undefined ? undefined : createHistoryStore(join(stateRoot, 'history'))
+  const storage = createSyncStorage(ctx.storageDomain, ctx.configEditor.documentPath)
+  const { backupStore, historyStore } = storage
+  const sync = createSync(patchAccess(), busy, storage.baseline)
   const restore = createRestore(busy)
   const syncCredentials = createCredentialSync()
   const unload = new AbortController()
+  ctx.effect(() => async () => {
+    unload.abort()
+    await storage.close()
+  }, 'settings sync storage')
   let autoStatus: { target: string; summary: string } | undefined
   const autoTarget = () => JSON.stringify([config.sync.url.get(), config.sync.username.get(), config.sync.localOnly.get()])
   let checking = false
@@ -228,10 +227,10 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
     const { url, directory, password, key } = await connection()
     const transport = webdav(url, { username, password, signal, directory })
     const backupScope = JSON.stringify([url.href, username])
-    const saveBackup = backupStore ? async (input: BackupInput) => { await backupStore.save(key, backupScope, input) } : undefined
+    const saveBackup = async (input: BackupInput) => { await backupStore.save(key, backupScope, input) }
     const historyScope = historyTarget(url.href, username, key)
     if (direction === 'history') {
-      const local = await historyStore?.read(historyScope)
+      const local = await historyStore.read(historyScope)
       try {
         const snapshot = await transport.read()
         const contents = snapshot ? decodeSnapshot(snapshot.bytes, key) : undefined
@@ -242,11 +241,10 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       }
     }
     if (direction === 'restore') {
-      if (!backupStore) throw new SyncError('本机备份存储不可用。')
       if (input.action === 'list') return backupStore.list(key, backupScope)
       if (!input.backupId) throw new SyncError('请选择要恢复的备份。')
       const state = localOnlyState(localOnly.get())
-      const identity = confirmation ? await historyStore?.device() : undefined
+      const identity = confirmation ? await historyStore.device() : undefined
       const warnings = new Set<string>()
       const warn = (text: string | undefined) => { if (text) warnings.add(text) }
       warn(identity?.warning)
@@ -263,7 +261,7 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
           return encodeSnapshot({ entries: after.entries, credentials: after.credentials, history: remoteHistory }, key, warn)
         },
         onRestored: async (outcome, changes) => {
-          if (!identity?.device || !historyStore || (!outcome.changed.length && !outcome.failed)) return
+          if (!identity?.device || (!outcome.changed.length && !outcome.failed)) return
           const restoredCredentials = outcome.appliedCount - changes.length
           const record = makeHistoryRecord(identity.device, { direction: 'restore', channel,
             result: outcome.failed ? outcome.appliedCount ? 'partial' : 'failed' : 'success',
@@ -312,11 +310,11 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
           }
           const outcome = await syncCredentials({ direction: runDirection, filename: credentialStore,
             saved, selection: inScope, describe: countsText, signal: runSignal ?? signal, dryRun, expectedRevision,
-            beforeWrite: saveBackup && (async change => {
+            beforeWrite: async change => {
               checkActive()
               await saveBackup({ direction: 'pull', target: 'local-credentials', ...change })
               checkActive()
-            }) })
+            } })
           return { summary: outcome.summary, edited: outcome.edited, saved: outcome.saved, revision: outcome.revision, counts: outcome.counts }
         } }
         : {},

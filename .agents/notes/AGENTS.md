@@ -35,3 +35,4 @@
 - [下载时跳过本机没有的条目](implemented/bug-fix/2026-12-05-download-skips-missing-entries.md)
 - [同步前备份与恢复](implemented/architecture/2026-12-07-sync-backup-restore.md)
 - [同步历史及设备来源](implemented/architecture/2026-12-07-sync-history.md)
+- [本机状态使用官方存储](implemented/architecture/2026-12-07-official-storage.md)
