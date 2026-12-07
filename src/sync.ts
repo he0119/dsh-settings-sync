@@ -7,6 +7,8 @@ import { decodeSnapshot, emptyCredentials, encodeSnapshot } from './snapshot.ts'
 import type { SnapshotCredentials, SnapshotKey } from './snapshot.ts'
 import { requireFileVersion } from './webdav.ts'
 import type { RemoteSnapshot, SnapshotTransport } from './webdav.ts'
+import { baselineDigest, baselineScope, decodeBaseline, EMPTY_BASELINE, encodeBaseline } from './baseline-store.ts'
+import type { Baseline, BaselineEntry, BaselineStore, BaselineValue } from './baseline-store.ts'
 
 /** 本机补丁文件的读写入口：读回每条目当前 config，按条目写回合并后的 config。 */
 export interface PatchAccess {
@@ -35,7 +37,6 @@ export interface ManualSyncResult {
 }
 
 type AutoSyncResult = { summary: string; credentialsPending?: string[] }
-type Baseline = Map<string, Map<string, PatchValue | undefined>>
 type Filter = (config: PatchConfig, id: string) => PatchConfig
 
 export interface SyncOptions {
@@ -50,6 +51,8 @@ export interface SyncOptions {
   filter?: Filter
   /** 上传合并底稿只去掉强制不同步的字段，保留其他设备已经上传的仅本机键。 */
   retainRemote?: Filter
+  /** 过滤规则中除 localOnly 外可能变化的部分，例如设置接口声明的秘密路径清单。须为稳定 JSON 数据。 */
+  baselineFilterIdentity?: unknown
   signal?: AbortSignal
   channel?: SyncChannel
   checkActive?: () => void
@@ -187,13 +190,74 @@ interface PullOutcome {
   failure?: { id: string; reason?: string }
 }
 
-export function createSync(access: PatchAccess, shared?: { current: boolean }) {
+type Digest = (id: string, path: string, value: PatchValue | undefined) => string | null
+
+function baselineEntry(baseline: Baseline, id: string) {
+  let entry = baseline.get(id)
+  if (!entry) baseline.set(id, entry = { complete: false, values: new Map() })
+  return entry
+}
+
+/** 未确认的父键或子键也会阻止推断这个键之前不存在。 */
+function unknownOverlap(entry: BaselineEntry, path: string) {
+  const segments = splitKey(path)
+  return [...entry.values].some(([other, value]) => value === false &&
+    (isPrefix(segments, splitKey(other)) || isPrefix(splitKey(other), segments)))
+}
+
+function knownValue(entry: BaselineEntry, path: string): BaselineValue {
+  if (unknownOverlap(entry, path)) return false
+  return entry.values.has(path) ? entry.values.get(path)! : entry.complete ? null : false
+}
+
+/** 两端均存在条目才可记忆共同值或之前不存在的键；首次差异与受保护的键必须显式保留为未知。 */
+function observeBaseline(baseline: Baseline, rawLocal: ReadonlyMap<string, PatchConfig>, rawRemote: ReadonlyMap<string, PatchConfig>,
+  local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>, excluded: readonly EntryPath[], digest: Digest) {
+  for (const id of baseline.keys()) {
+    // 远端完全没有该条目不是清空配置；以后重新出现应该当作首次比较。
+    if (!rawRemote.has(id)) baseline.delete(id)
+  }
+  for (const id of rawLocal.keys()) {
+    if (!rawRemote.has(id)) continue
+    const entry = baselineEntry(baseline, id)
+    const left = flattenConfig(local.get(id) ?? {})
+    const right = flattenConfig(remote.get(id) ?? {})
+    for (const other of excluded) if (other.id === id) entry.values.set(pathKey(other.path), false)
+    const paths = [...new Set([...left.keys(), ...right.keys(), ...entry.values.keys()])]
+    const different = paths.filter(path => !deepEqual(left.get(path), right.get(path)))
+    for (const path of paths) {
+      const segments = splitKey(path)
+      if (excluded.some(other => overlaps({ id, path: segments }, other))) {
+        entry.values.set(path, false)
+      } else if (deepEqual(left.get(path), right.get(path))) {
+        // 未知父键不因其本身不再是叶子而变成已知：底下仍可能有未确认的配置。
+        if (left.get(path) === undefined && entry.values.get(path) === false &&
+          different.some(other => overlaps({ id, path: segments }, { id, path: splitKey(other) }))) continue
+        entry.values.set(path, digest(id, path, left.get(path)))
+      }
+    }
+    for (const path of different) {
+      if (!entry.values.has(path)) entry.values.set(path, knownValue(entry, path))
+    }
+    entry.complete = true
+  }
+}
+
+export function createSync(access: PatchAccess, shared?: { current: boolean }, baselineStore?: BaselineStore) {
   const confirmationSecret = randomBytes(32)
   const busy = shared ?? { current: false }
-  let target: string | undefined
-  const baseline: Baseline = new Map()
+  let memory: string | null = null
+  const store: BaselineStore = baselineStore ?? { read: async () => memory, write: async value => { memory = value } }
+  async function save(document: string) {
+    try { await store.write(document) } catch {
+      throw new SyncError('保存自动同步基准失败，本轮已停止。已经写入的配置保持原状；请检查本机状态目录和文件权限。')
+    }
+  }
+  /** 恢复配置前由调用方在同一把同步锁内清除基准，失败时不得继续恢复。 */
+  async function invalidateBaseline() { await save(EMPTY_BASELINE) }
 
   async function applyPull(changes: readonly EntryChange[], rawLocal: ReadonlyMap<string, PatchConfig>,
+    onApplied: (id: string, next: PatchConfig) => Promise<void>,
     signal?: AbortSignal, checkActive?: () => void): Promise<PullOutcome> {
     const applied: string[] = []
     const skipped: string[] = []
@@ -214,26 +278,21 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       for (const change of changes) {
         if (change.id !== id) continue
         applied.push(changeId(change))
-        remember(change)
+      }
+      try { await onApplied(id, next) } catch (error) {
+        return { applied, skipped, failure: { id, reason: error instanceof SyncError ? error.message : '保存同步基准失败。' } }
       }
     }
     return { applied, skipped }
-  }
-
-  function knownValues(id: string) {
-    let values = baseline.get(id)
-    if (!values) baseline.set(id, values = new Map())
-    return values
-  }
-
-  function remember(change: EntryChange) {
-    knownValues(change.id).set(pathKey(change.path), change.after)
   }
 
   async function autoSync(rawLocal: ReadonlyMap<string, PatchConfig>,
     local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>,
     retained: ReadonlyMap<string, PatchConfig>, excluded: readonly EntryPath[],
     transport: SnapshotTransport, snapshot: RemoteSnapshot | null, key: SnapshotKey,
+    baseline: Baseline, digest: Digest, rawRemote: ReadonlyMap<string, PatchConfig>,
+    prepare: (changes: readonly EntryChange[]) => Promise<void>,
+    onPull: (id: string, next: PatchConfig) => Promise<void>, onPush: (next: Map<string, PatchConfig>) => Promise<void>,
     signal?: AbortSignal, checkActive?: () => void, credentials: SnapshotCredentials = emptyCredentials()): Promise<AutoSyncResult> {
     let push: EntryChange[] = []
     let pull: EntryChange[] = []
@@ -244,35 +303,39 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
     for (const id of new Set([...local.keys(), ...remote.keys(), ...baseline.keys()])) {
       const left = flattenConfig(local.get(id) ?? {})
       const right = flattenConfig(remote.get(id) ?? {})
-      const values = knownValues(id)
-      for (const path of new Set([...left.keys(), ...right.keys(), ...values.keys()])) {
+      const entry = baseline.get(id) ?? { complete: false, values: new Map<string, BaselineValue>() }
+      for (const path of new Set([...left.keys(), ...right.keys(), ...entry.values.keys()])) {
         const localValue = left.get(path)
         const remoteValue = right.get(path)
         const segments = splitKey(path)
         if (excluded.some(other => overlaps({ id, path: segments }, other))) {
-          values.delete(path)
           if (!deepEqual(localValue, remoteValue)) blockedPaths.push({ id, path: segments })
           continue
         }
-        const known = values.get(path)
-        if (deepEqual(localValue, remoteValue)) {
-          values.set(path, localValue)
-          continue
-        }
-        if (values.has(path) && deepEqual(remoteValue, known) && rawLocal.has(id)) push.push({ id, path: segments, before: remoteValue, after: localValue })
-        else if (values.has(path) && deepEqual(localValue, known)) pull.push({ id, path: segments, before: localValue, after: remoteValue })
+        if (deepEqual(localValue, remoteValue)) continue
+        const known = knownValue(entry, path)
+        const both = rawLocal.has(id) && rawRemote.has(id)
+        if (both && known !== false && digest(id, path, remoteValue) === known) push.push({ id, path: segments, before: remoteValue, after: localValue })
+        else if (both && known !== false && digest(id, path, localValue) === known) pull.push({ id, path: segments, before: localValue, after: remoteValue })
         else {
           conflicts.push(nodeId([id, ...segments]))
           conflictPaths.push({ id, path: segments })
         }
       }
     }
+    // 两边分别改了相互重叠的父子路径时，不能互相覆盖并交换成彼此原来的值。
+    for (const up of push) for (const down of pull) {
+      if (!overlaps(up, down)) continue
+      conflictPaths.push(up, down)
+      conflicts.push(changeId(up), changeId(down))
+    }
     // 对象换成标量时，不能顺带覆盖另一边还需要人工确认的子键。
     const eligible = new Set(protectedChanges([...push, ...pull], [...blockedPaths, ...conflictPaths]))
     push = push.filter(change => eligible.has(change))
     pull = pull.filter(change => eligible.has(change))
+    await prepare([...push, ...pull])
     if (pull.length) {
-      const { skipped, failure } = await applyPull(pull, rawLocal, signal, checkActive)
+      const { skipped, failure } = await applyPull(pull, rawLocal, onPull, signal, checkActive)
       if (failure) {
         throw new SyncError(`自动下载在「${failure.id}」处中断。${failure.reason ?? '请检查本机配置。'}`)
       }
@@ -286,9 +349,10 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       const merged = mergeChanges(retained, push)
       // 自动同步只搬配置，快照里的凭据原样带过去。
       await transport.write(encodeSnapshot({ entries: merged, credentials }, key), snapshot)
-      for (const change of push) remember(change)
+      await onPush(merged)
     }
-    const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${conflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
+    const uniqueConflicts = [...new Set(conflicts)]
+    const notes = uniqueConflicts.length ? `需要手动确认：${uniqueConflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${uniqueConflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
     return { summary: `自动同步上传 ${push.length} 项，下载 ${pull.length} 项。${skippedText}${notes}` }
   }
 
@@ -296,7 +360,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
   function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult>
   async function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult> {
     const { direction, confirmation, url, username, transport, key, localOnly = [], filter = identity, retainRemote = filter,
-      signal, channel = 'web', checkActive, credentials, pendingCredentials } = options
+      baselineFilterIdentity, signal, channel = 'web', checkActive, credentials, pendingCredentials } = options
     if (!['push', 'pull', 'auto'].includes(direction)) throw new SyncError('请选择上传或下载。')
     if (busy.current) throw new SyncError('上一轮同步还在运行。请等它结束后重新预览。')
     busy.current = true
@@ -312,29 +376,66 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       const retained = filterAll(rawRemote, retainRemote)
       const savedCredentials = decoded?.credentials ?? emptyCredentials()
       const excluded = [...excludedPaths(rawLocal, local), ...excludedPaths(rawRemote, saved)]
-      const scope = createHmac('sha256', confirmationSecret)
-        .update(JSON.stringify([url, username, localOnly])).update(key).digest('hex')
-      if (scope !== target) {
-        target = scope
-        baseline.clear()
+      const scope = baselineScope(key, url, username, localOnly, baselineFilterIdentity)
+      let document: string | null
+      try { document = await store.read() } catch {
+        throw new SyncError('读取自动同步基准失败。本轮未同步，请检查本机状态目录和文件权限。')
+      }
+      const { baseline, invalid } = decodeBaseline(document, key, scope)
+      const warning = invalid ? '本机自动同步基准已损坏或格式过旧，未确认的差异需要手动确认。' : ''
+      const digest: Digest = (id, path, value) => baselineDigest(key, scope, id, path, value)
+      async function persist(next = encodeBaseline(baseline, key, scope)) {
+        if (document === next) return
+        await save(next)
+        document = next
       }
       // 快照消失后可能由另一台设备重新创建，旧基准不能用来判定新快照中的缺失是删除。
-      if (!remote) baseline.clear()
+      if (!remote) {
+        baseline.clear()
+        if (document !== null) await persist(EMPTY_BASELINE)
+      }
+      // 在写入配置前将本轮计划改动的键记为未知；崩溃或保存新基准失败，重启也不会借旧值做推断。
+      const prepare = async (changes: readonly EntryChange[]) => {
+        signal?.throwIfAborted()
+        checkActive?.()
+        for (const { id, path } of changes) baselineEntry(baseline, id).values.set(pathKey(path), false)
+        await persist()
+      }
+      let currentLocal = new Map(rawLocal)
+      let currentRemote = rawRemote
+      const observe = () => {
+        const left = filterAll(currentLocal, filter)
+        const right = filterAll(currentRemote, filter)
+        observeBaseline(baseline, currentLocal, currentRemote, left, right,
+          [...excludedPaths(currentLocal, left), ...excludedPaths(currentRemote, right)], digest)
+      }
+      const onPull = async (id: string, next: PatchConfig) => {
+        currentLocal.set(id, next)
+        observe()
+        await persist()
+      }
+      const onPush = async (next: Map<string, PatchConfig>) => {
+        currentRemote = next
+        observe()
+        await persist()
+      }
       if (direction === 'auto') {
-        if (!remote) return { summary: '远端还没有配置快照。请先在一台设备上传。', changed: [], applied: [] }
-        const result = await autoSync(rawLocal, local, saved, retained, excluded, transport, remote, key, signal, checkActive, savedCredentials)
+        if (!remote) return { summary: warning + '远端还没有配置快照。请先在一台设备上传。', changed: [], applied: [] }
+        observe()
+        const result = await autoSync(rawLocal, local, saved, retained, excluded, transport, remote, key,
+          baseline, digest, rawRemote, prepare, onPull, onPush, signal, checkActive, savedCredentials)
         const pending = pendingCredentials === undefined ? [] : await pendingCredentials()
         const note = pending.length
           ? `另有 ${pending.length} 项凭据有变化，凭据只随手动同步搬运，请在同步范围里处理。`
           : ''
-        return { summary: result.summary + note, ...pending.length ? { credentialsPending: pending } : {} }
+        return { summary: result.summary + warning + note, ...pending.length ? { credentialsPending: pending } : {} }
       }
       const changes = protectedChanges(direction === 'push' ? planManual(saved, local, rawLocal) : planManual(local, saved, rawRemote), excluded)
       const names = changes.map(changeId)
       const kept = direction === 'pull' ? [...local].filter(([id, value]) => !rawRemote.has(id) && Object.keys(value).length).map(([id]) => id) : []
       const keptText = kept.length ? `本机有 ${kept.length} 个条目不在远端快照里，保持本机配置：${kept.slice(0, 5).join('、')}${kept.length > 5 ? ' 等' : ''}。` : ''
       const token = createHmac('sha256', confirmationSecret)
-        .update(JSON.stringify([channel, direction, url, username, localOnly,
+        .update(JSON.stringify([channel, direction, scope, url, username, localOnly,
           [...rawLocal].sort(), [...local].sort(), changes, remote?.etag ?? null]))
         .update(remote?.bytes ?? Buffer.alloc(0))
         .digest('hex')
@@ -348,7 +449,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       if (!changes.length && !credentialWork) {
         // 没有写入计划就不发确认值，网页直接展示结果。曾有改动的旧确认值也不能继续使用。
         if (confirmation) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
-        return { summary: ['没有需要同步的内容。', keptText].filter(Boolean).join('\n'), changed: [], applied: [] }
+        // 无配置、凭据写入，但可以记录两端已经相同的键，供下次自动检查使用。
+        if (remote) { observe(); await prepare([]) }
+        return { summary: ['没有需要同步的内容。', keptText, warning].filter(Boolean).join('\n'), changed: [], applied: [] }
       }
       if (!confirmation) {
         const action = direction === 'push' ? '上传到远端' : '从远端写到本机'
@@ -356,7 +459,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
         const configLine = changes.length
           ? `将${action} ${changes.length} 项配置，涉及 ${entryCount(changes)} 个条目。${removed ? `其中 ${removed} 项将被删除。` : ''}`
           : '没有需要同步的配置。'
-        const parts = [configLine, ...changes.length ? summarize(changes) : [], keptText,
+        const parts = [configLine, ...changes.length ? summarize(changes) : [], keptText, warning,
           ...credentialWork ? credentialText : []]
         parts.push('请确认后再应用。')
         return {
@@ -369,6 +472,10 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       const expected = combinedConfirmation(token, credentialWork ? credentialText.join('\n') : '')
       if (confirmation !== expected) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
       checkActive?.()
+      observe()
+      await prepare(changes)
+      signal?.throwIfAborted()
+      checkActive?.()
       // 确认之后才真的动手：下载方向在这里写本机凭据文件，上传方向下面统一写快照。
       const appliedPlan = credentials === undefined ? null : await credentials({ direction, signal, dryRun: false })
       if (direction === 'push') {
@@ -377,11 +484,15 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
         // 上传时只要配置或凭据有一边要动，就重写整份快照。
         if (changes.length || credentialWorkOf(appliedPlan)) {
           signal?.throwIfAborted()
+          checkActive?.()
           await transport.write(encodeSnapshot({ entries: merged, credentials: appliedPlan?.saved ?? savedCredentials }, key), remote)
+          try { await onPush(merged) } catch (error) {
+            return withCredentials({ summary: `已上传 ${names.length} 项配置。${error instanceof SyncError ? error.message : '保存同步基准失败。'}`,
+              changed: names, applied: names }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null)
+          }
         }
-        for (const change of changes) remember(change)
         return withCredentials({
-          summary: changes.length ? `已上传 ${names.length} 项配置。` : '没有需要同步的配置。',
+          summary: (changes.length ? `已上传 ${names.length} 项配置。` : '没有需要同步的配置。') + warning,
           changed: names, applied: names,
         }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null)
       }
@@ -389,7 +500,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
         ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark }
         : null
       if (changes.length) {
-        const { applied, skipped, failure } = await applyPull(changes, rawLocal, signal, checkActive)
+        const { applied, skipped, failure } = await applyPull(changes, rawLocal, onPull, signal, checkActive)
         const skippedText = skipped.length
           ? `本机没有 ${skipped.length} 个条目，已跳过：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? ' 等' : ''}。`
           : ''
@@ -397,22 +508,22 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
           const reason = failure.reason ?? 'DSH 拒绝了这个条目的写入。请检查插件版本与配置覆盖。'
           const done = applied.length ? `已保存：${applied.join('、')}。` : '尚未保存任何配置。'
           const credentialDone = credentialWork ? '凭据已经写入本机文件。' : ''
-          return withCredentials({ summary: `同步停在「${failure.id}」。${reason}${skippedText}${done}${credentialDone}`, changed: names, applied },
+          return withCredentials({ summary: `同步停在「${failure.id}」。${reason}${skippedText}${done}${credentialDone}${warning}`, changed: names, applied },
             credentialPart)
         }
         // 跳过的条目这次本来就不写，不算进「要应用的配置」，页面按成功显示。
         const skippedIds = new Set(skipped)
         return withCredentials({
-          summary: `已应用 ${applied.length} 项配置。${skippedText}${keptText}`,
+          summary: `已应用 ${applied.length} 项配置。${skippedText}${keptText}${warning}`,
           changed: changes.filter(change => !skippedIds.has(change.id)).map(changeId),
           applied,
         }, credentialPart)
       }
-      return withCredentials({ summary: '没有需要同步的配置。', changed: [], applied: [] }, credentialPart)
+      return withCredentials({ summary: '没有需要同步的配置。' + warning, changed: [], applied: [] }, credentialPart)
     } finally {
       busy.current = false
     }
   }
 
-  return sync
+  return Object.assign(sync, { invalidateBaseline })
 }

@@ -54,9 +54,10 @@ encryption key.
 - Every entry in this device's patch file syncs by default. Upload once by hand first; automatic
   sync needs a snapshot on the remote side.
 - Automatic sync is off by default. After you enable and save "Automatic sync", DSH checks once a
-  minute while it runs. Previously matching keys changed or deleted on one side sync automatically; when both sides changed the
-  same key, confirm manually. After DSH restarts, the comparison baseline is rebuilt from the keys
-  that are the same on both sides, and keys that still differ need manual confirmation.
+  minute while it runs. One-sided edits, deletions and new keys in known entries sync automatically;
+  when both sides change the same key differently, confirm manually. The comparison baseline is stored
+  locally and survives restarts. On first sync, when the target or scope changes, or when the baseline
+  is unavailable, unknown differences still need manual confirmation.
 - With the plugin enabled, open **Plugins → Sync settings** in the web UI and find "Sync settings".
   Click "Preview upload" or "Preview download", scroll through every configuration key that would
   be added, changed or deleted and the credential change counts, then click "Confirm upload" or "Confirm download".
