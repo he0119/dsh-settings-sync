@@ -7,13 +7,14 @@ import { isConflictChoice } from './conflict-plan.ts'
 import type { ConflictChoice, ConflictDifference } from './conflict-plan.ts'
 import type { BackupList } from './backup-store.ts'
 import type { RestoreResult } from './restore.ts'
+import type { HistoryRecord } from './history.ts'
 
 const PATH = '/api/dsh-settings-sync/run'
 const MAX_BODY_BYTES = 1024
 const MAX_CREDENTIAL_BODY_BYTES = 256 * 1024
 
 function json(res: ServerResponse, status: number,
-  body: ManualSyncResult | { summary: string } | { error: string } | ScopeListResult | { entries: string[] } | { differences: ConflictDifference[] } | BackupList | RestoreResult) {
+  body: ManualSyncResult | { summary: string } | { error: string } | ScopeListResult | { entries: string[] } | { differences: ConflictDifference[] } | BackupList | RestoreResult | HistoryList) {
   if (res.destroyed) return
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -51,10 +52,12 @@ export type ResolveRequest = { action: 'list' } | { choices: ConflictChoice[]; c
 export type RunResolve = (input: ResolveRequest, signal: AbortSignal) => Promise<ManualSyncResult | { differences: ConflictDifference[] }>
 export type RestoreRequest = { action: 'list' } | { backupId: string; confirmation?: string }
 export type RunRestore = (input: RestoreRequest, signal: AbortSignal) => Promise<BackupList | RestoreResult>
+export interface HistoryList { local: HistoryRecord[]; remote: HistoryRecord[]; warning?: string }
+type ListHistory = (signal: AbortSignal) => Promise<HistoryList>
 
 export function registerSyncRoute(webServer: { register(route: SyncRoute): () => void },
   runSync: RunWebSync, autoStatus?: () => string, listCredentials?: ListCredentials,
-  listSettings?: ListSettings, runResolve?: RunResolve, runRestore?: RunRestore) {
+  listSettings?: ListSettings, runResolve?: RunResolve, runRestore?: RunRestore, listHistory?: ListHistory) {
   return webServer.register({
     kind: 'exact', path: PATH, auth: 'required',
     async handler(req, res) {
@@ -80,6 +83,12 @@ export function registerSyncRoute(webServer: { register(route: SyncRoute): () =>
         const scope = input && typeof input === 'object' && 'scope' in input ? input.scope : undefined
         const action = input && typeof input === 'object' && 'action' in input ? input.action : undefined
         const selection = input && typeof input === 'object' && 'selection' in input ? input.selection : undefined
+        if (direction === 'history' && listHistory) {
+          if (size > MAX_BODY_BYTES || action !== 'list' || confirmation !== undefined || scope !== undefined || selection !== undefined) {
+            return json(res, 400, { error: '历史请求格式无效。' })
+          }
+          return json(res, 200, await listHistory(cancellation.signal))
+        }
         if (direction === 'restore' && runRestore) {
           const backupId = input && typeof input === 'object' && 'backupId' in input ? input.backupId : undefined
           if (size > MAX_BODY_BYTES || scope !== undefined || selection !== undefined || (confirmation !== undefined &&

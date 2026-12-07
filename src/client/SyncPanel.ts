@@ -593,6 +593,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     ),
     settingsActions(),
     h(ConflictPanel, { key: auxKey, ...auxProps }),
-    h(RecoveryPanel, { key: `recovery-${auxKey}`, ...auxProps }),
+    h(RecoveryPanel, { key: `recovery-${auxKey}`, ...auxProps, showHistory: true }),
   )
 }

@@ -332,10 +332,16 @@ test('真实宿主接口先备份上传和下载，随后通过预览确认恢�
     return result.body as { applied: string[]; failed?: boolean }
   }
   assert.deepEqual(await list(), [])
+  assert.deepEqual((await host.post({ direction: 'history', action: 'list' })).body, { local: [], remote: [] })
   await confirm({ direction: 'push' })
   assert.deepEqual(decodeSnapshot(bytes, key).entries.get('demo'), { value: 2 })
   const remote = (await list()).find(item => item.target === 'remote')!
   assert.ok(remote)
+  let history = (await host.post({ direction: 'history', action: 'list' })).body as { local: import('../src/history.ts').HistoryRecord[]; remote: import('../src/history.ts').HistoryRecord[] }
+  assert.equal(history.local.length, 1)
+  assert.equal(history.remote.length, 1)
+  assert.equal(history.local[0].device.id, history.remote[0].device.id)
+  assert.deepEqual(history.remote[0].changes, [{ entryId: 'demo', path: ['value'], action: 'modified', direction: 'push' }])
   await confirm({ direction: 'restore', backupId: remote.id })
   assert.deepEqual(decodeSnapshot(bytes, key).entries.get('demo'), { value: 1 })
   await confirm({ direction: 'pull' })
@@ -348,4 +354,8 @@ test('真实宿主接口先备份上传和下载，随后通过预览确认恢�
   assert.equal(restored.failed, undefined)
   assert.deepEqual(configs.get('demo'), { value: 2, secret: 'fake-secret', unrelated: true })
   assert.doesNotMatch(JSON.stringify(await list()), /fake-secret/)
+  history = (await host.post({ direction: 'history', action: 'list' })).body as typeof history
+  assert.deepEqual(history.local.map(record => record.direction), ['restore', 'pull', 'restore', 'push'])
+  assert.deepEqual(history.remote.map(record => record.direction), ['restore', 'push'])
+  assert.doesNotMatch(JSON.stringify(history), /fake-secret|unrelated/)
 })
