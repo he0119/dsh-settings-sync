@@ -115,6 +115,19 @@ test('两边同时修改或删除与修改冲突时不自动覆盖，空条目�
   assert.deepEqual(f.remote().get('empty'), {})
 })
 
+test('两端独立新增互相重叠的父子键时不自动交换或覆盖值', async t => {
+  const f = await fixture(t, { demo: {} })
+  await f.auto()
+  f.local.set('demo', { x: 1 })
+  f.replaceRemote({ demo: { x: { y: 2 } } })
+  const status = await f.auto()
+  assert.match(status.summary, /上传 0 项，下载 0 项/)
+  assert.match(status.summary, /需要手动确认：/)
+  assert.match(status.summary, /demo:x.y/)
+  assert.deepEqual(f.local.get('demo'), { x: 1 })
+  assert.deepEqual(f.remote().get('demo'), { x: { y: 2 } })
+})
+
 test('远端完整条目消失不当作删除，重新出现不借用先前基准', async t => {
   const f = await fixture(t, { demo: { v: 1 }, keep: { v: 2 } })
   await f.auto()

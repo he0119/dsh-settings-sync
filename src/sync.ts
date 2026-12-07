@@ -321,6 +321,12 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         }
       }
     }
+    // 两边分别改了相互重叠的父子路径时，不能互相覆盖并交换成彼此原来的值。
+    for (const up of push) for (const down of pull) {
+      if (!overlaps(up, down)) continue
+      conflictPaths.push(up, down)
+      conflicts.push(changeId(up), changeId(down))
+    }
     // 对象换成标量时，不能顺带覆盖另一边还需要人工确认的子键。
     const eligible = new Set(protectedChanges([...push, ...pull], [...blockedPaths, ...conflictPaths]))
     push = push.filter(change => eligible.has(change))
@@ -343,7 +349,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       await transport.write(encodeSnapshot({ entries: merged, credentials }, key), snapshot)
       await onPush(merged)
     }
-    const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${conflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
+    const uniqueConflicts = [...new Set(conflicts)]
+    const notes = uniqueConflicts.length ? `需要手动确认：${uniqueConflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${uniqueConflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
     return { summary: `自动同步上传 ${push.length} 项，下载 ${pull.length} 项。${skippedText}${notes}` }
   }
 
