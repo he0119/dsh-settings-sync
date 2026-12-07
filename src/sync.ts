@@ -304,7 +304,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         if (change.id !== id) continue
         applied.push(changeId(change))
       }
-      await onApplied(id, next, changes.filter(change => change.id === id))
+      try { await onApplied(id, next, changes.filter(change => change.id === id)) } catch (error) {
+        return { applied, skipped, failure: { id, reason: error instanceof SyncError ? error.message : '保存同步基准失败。' } }
+      }
     }
     return { applied, skipped }
   }
@@ -348,6 +350,12 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         }
       }
     }
+    // 两边分别改了相互重叠的父子路径时，不能互相覆盖并交换成彼此原来的值。
+    for (const up of push) for (const down of pull) {
+      if (!overlaps(up, down)) continue
+      conflictPaths.push(up, down)
+      conflicts.push(changeId(up), changeId(down))
+    }
     // 对象换成标量时，不能顺带覆盖另一边还需要人工确认的子键。
     const eligible = new Set(protectedChanges([...push, ...pull], [...blockedPaths, ...conflictPaths]))
     push = push.filter(change => eligible.has(change))
@@ -371,7 +379,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       await commitRemote(merged, push, credentials)
       await onPush(merged)
     }
-    const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${conflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
+    const uniqueConflicts = [...new Set(conflicts)]
+    const notes = uniqueConflicts.length ? `需要手动确认：${uniqueConflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${uniqueConflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
     return { summary: `自动同步上传 ${push.length} 项，下载 ${appliedPull} 项。${skippedText}${notes}` }
   }
 
@@ -535,6 +544,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           const outcome = await applyPull(pull, rawLocal, onPull, beforeLocal, signal, checkActive)
           applied.push(...outcome.applied)
           if (outcome.failure || outcome.skipped.length) {
+            if (!push.length && applied.length === names.length && outcome.failure) {
+              return await finish({ changed: names, applied, summary: `已下载 ${applied.length} 项配置。${outcome.failure.reason ?? '保存同步基准失败。'}${warning}` })
+            }
             return await finish({ changed: names, applied, summary: `逐项同步下载未完成，未执行上传。已应用 ${applied.length} 项。${outcome.failure?.reason ?? '请重新读取差异。'}${warning}` }, true)
           }
         }
@@ -545,7 +557,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
             const merged = mergeChanges(retained, push)
             await commitRemote(merged, push, savedCredentials)
             applied.push(...push.map(changeId))
-            await onPush(merged)
+            try { await onPush(merged) } catch (error) {
+              return await finish({ changed: names, applied, summary: `已上传 ${push.length} 项、下载 ${pull.length} 项配置。${error instanceof SyncError ? error.message : '保存同步基准失败。'}${warning}` })
+            }
           } catch (error) {
             return await finish({ changed: names, applied, summary: `逐项同步上传未完成。已确认应用 ${applied.length} 项。${error instanceof SyncError ? error.message : '请重新读取差异。'}${warning}` }, true)
           }
@@ -580,6 +594,13 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       const credentialText = credentialWorkOf(credentialPlan) ? [credentialPlan!.summary] : []
       const credentialWork = credentialWorkOf(credentialPlan)
       const credentialConfirmation = credentialWork ? JSON.stringify([credentialText, credentialPlan?.revision ?? null]) : ''
+      if (!changes.length && !credentialWork) {
+        // 没有写入计划就不发确认值，网页直接展示结果。曾有改动的旧确认值也不能继续使用。
+        if (confirmation) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
+        // 无配置、凭据写入，但可以记录两端已经相同的键，供下次自动检查使用。
+        if (remote) { observe(); await prepare([]) }
+        return { summary: ['没有需要同步的内容。', keptText, warning, ...historyWarnings].filter(Boolean).join('\n'), changed: [], applied: [] }
+      }
       if (!confirmation) {
         const action = direction === 'push' ? '上传到远端' : '从远端写到本机'
         const removed = changes.filter(change => change.after === undefined).length
@@ -619,7 +640,10 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           checkActive?.()
           await commitRemote(merged, changes, appliedPlan?.saved ?? savedCredentials,
             appliedPlan?.counts ? appliedPlan.counts.added + appliedPlan.counts.replaced : Number(credentialWork), appliedPlan?.counts)
-          await onPush(merged)
+          try { await onPush(merged) } catch (error) {
+            return await finish(withCredentials({ summary: `已上传 ${names.length} 项配置。${error instanceof SyncError ? error.message : '保存同步基准失败。'}`,
+              changed: names, applied: names }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null))
+          }
         }
         return await finish(withCredentials({
           summary: (changes.length ? `已上传 ${names.length} 项配置。` : '没有需要同步的配置。') + warning,
@@ -631,6 +655,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         : null
       if (changes.length) {
         const { applied, skipped, failure } = await applyPull(changes, rawLocal, onPull, beforeLocal, signal, checkActive)
+        const skippedIds = new Set(skipped)
+        attemptedChanges -= changes.filter(change => skippedIds.has(change.id)).length
         const skippedText = skipped.length
           ? `本机没有 ${skipped.length} 个条目，已跳过：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? ' 等' : ''}。`
           : ''
@@ -639,10 +665,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           const done = applied.length ? `已保存：${applied.join('、')}。` : '尚未保存任何配置。'
           const credentialDone = credentialWork ? '凭据已经写入本机文件。' : ''
           return await finish(withCredentials({ summary: `同步停在「${failure.id}」。${reason}${skippedText}${done}${credentialDone}${warning}`, changed: names, applied },
-            credentialPart), true)
+            credentialPart), completed.length !== attemptedChanges || (credentialAttempted && !credentialApplied))
         }
         // 跳过的条目这次本来就不写，不算进「要应用的配置」，页面按成功显示。
-        const skippedIds = new Set(skipped)
         return await finish(withCredentials({
           summary: `已应用 ${applied.length} 项配置。${skippedText}${keptText}${warning}`,
           changed: changes.filter(change => !skippedIds.has(change.id)).map(changeId),

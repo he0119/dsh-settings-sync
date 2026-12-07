@@ -68,11 +68,18 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       async write(id, next, expected) {
         const row = ctx.configEditor.entries().find(candidate => candidate.options.id === id)
         if (row === undefined || expected === undefined) throw new MissingEntryError(`本机没有条目「${id}」，这条配置已跳过。`)
-        await ctx.configEditor.editRow(row, () => {
+        await ctx.configEditor.editRow(row, (_current, inherited) => {
           // 在宿主的 profile 写锁内核对实际补丁，而不是会包含继承值的生效配置。
           if (!deepEqual(patchAccess().read().get(id), expected)) throw new SyncError('本机配置已变化。请重新预览。')
+          // 宿主会删除与继承值相同的配置补丁；不能把这种非空补丁当成已写入。
+          if (Object.keys(next).length && deepEqual(next, inherited as PatchConfig)) {
+            throw new SyncError('这份配置与本机继承值相同，DSH 无法保留显式补丁。请调整继承配置后重试。')
+          }
           return next as Record<string, unknown>
         })
+        if (!deepEqual(patchAccess().read().get(id), next)) {
+          throw new SyncError('写入后本机补丁与预览不一致。请检查实际配置，重新预览。')
+        }
       },
     }
   }

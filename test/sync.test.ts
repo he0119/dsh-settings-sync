@@ -580,6 +580,46 @@ test('只有凭据要搬时预览也说清楚，配置这一边保持不动', as
   assert.match(preview.summary, /没有需要同步的配置/)
   assert.match(preview.summary, /凭据：新增 2 项/)
   assert.deepEqual(preview.changed, ['凭据文件'])
+  assert.ok(preview.confirmation)
+  assert.match(preview.summary, /请确认后再应用。$/)
+  assert.equal(remote.state.writes, 0)
+})
+
+test('配置和凭据均无改动时，上传下载直接返回结果，不生成确认值也不写入', async () => {
+  const { access, written } = fixture({ demo: { enabled: true } })
+  const saved = { refs: { EXAMPLE: 'fake-key' }, records: {} }
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', { enabled: true }]]), credentials: saved }, key))
+  const sync = createSync(access)
+  const args = { url: 'https://dav.test/settings.bin', key, access, transport: remote.transport }
+  for (const direction of ['push', 'pull'] as const) {
+    for (const credentials of [undefined, async () => null, async ({ dryRun }: { dryRun: boolean }) => {
+      assert.equal(dryRun, true)
+      return { summary: '凭据：新增 0 项，覆盖同名凭据 0 项。', edited: false, saved }
+    }]) {
+      assert.deepEqual(await sync({ ...args, direction, credentials }), {
+        summary: '没有需要同步的内容。', changed: [], applied: [],
+      })
+    }
+  }
+  assert.equal(remote.state.writes, 0)
+  assert.deepEqual(written, [])
+})
+
+test('预览后改动消失，拒绝旧确认值；空下载仍说明保留的本机条目', async () => {
+  const { access, files, written } = fixture({ demo: { enabled: false }, extra: { enabled: true } })
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', { enabled: true }]]), credentials: { refs: {}, records: {} } }, key))
+  const sync = createSync(access)
+  const args = { direction: 'pull' as const, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport }
+  const preview = await sync(args)
+  assert.ok(preview.confirmation)
+  files.set('demo', { enabled: true })
+  await assert.rejects(sync({ ...args, confirmation: preview.confirmation }), /请重新预览/)
+  const result = await sync(args)
+  assert.equal(result.confirmation, undefined)
+  assert.match(result.summary, /^没有需要同步的内容。/)
+  assert.match(result.summary, /保持本机配置：extra/)
+  assert.deepEqual(written, [])
+  assert.equal(remote.state.writes, 0)
 })
 
 test('自动同步不搬凭据，只提示还有几项要手动处理', async () => {
@@ -654,6 +694,28 @@ test('历史只记录实际成功的写入，失败和部分成功不计入未�
   assert.equal(records[0].result, 'failed')
   assert.deepEqual(records[0].changes, [])
   assert.deepEqual(files.get('b'), { value: 1 })
+})
+
+test('历史不把跳过未安装条目误报为写入失败', async () => {
+  const { access } = fixture({ demo: { value: 1 } })
+  const remote = transport(encodeSnapshot({ entries: new Map([['demo', { value: 2 }], ['absent', { value: 3 }]]), credentials: { refs: {}, records: {} } }, key))
+  const target: PatchAccess = { read: access.read, async write(id, value) {
+    if (id === 'absent') throw new MissingEntryError('条目不存在')
+    await access.write(id, value)
+  } }
+  const records: HistoryRecord[] = []
+  const history: HistoryStore = { device: async () => ({ device: { id: '29f70595-b4bc-4ec3-8560-f9cd5db1ee28', name: '测试设备' } }),
+    read: async () => ({ records }), append: async (_target, record) => { records.unshift(record); return {} } }
+  const sync = createSync(target)
+  const args = { direction: 'pull' as const, url: 'https://dav.test/settings.bin', key, access: target, transport: remote.transport, history }
+  let preview = await sync(args)
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual(result.applied, ['demo:value'])
+  assert.equal(records[0].result, 'success')
+  assert.equal(records[0].attemptedChanges, 1)
+  preview = await sync(args)
+  await sync({ ...args, confirmation: preview.confirmation })
+  assert.equal(records.length, 1)
 })
 
 test('自动同步实际增删与手动凭据写入的历史会进入加密快照', async () => {
