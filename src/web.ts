@@ -3,13 +3,15 @@ import type { ManualSyncInput, ManualSyncResult } from './sync.ts'
 import { SyncError } from './error.ts'
 import { MAX_CREDENTIAL_SELECTION } from './credential-sync.ts'
 import type { ScopeListResult } from './scope-list.ts'
+import { isConflictChoice } from './conflict-plan.ts'
+import type { ConflictChoice, ConflictDifference } from './conflict-plan.ts'
 
 const PATH = '/api/dsh-settings-sync/run'
 const MAX_BODY_BYTES = 1024
 const MAX_CREDENTIAL_BODY_BYTES = 256 * 1024
 
 function json(res: ServerResponse, status: number,
-  body: ManualSyncResult | { summary: string } | { error: string } | ScopeListResult | { entries: string[] }) {
+  body: ManualSyncResult | { summary: string } | { error: string } | ScopeListResult | { entries: string[] } | { differences: ConflictDifference[] }) {
   if (res.destroyed) return
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -43,10 +45,12 @@ export interface SyncRoute {
 export type RunWebSync = (input: ManualSyncInput, signal: AbortSignal, channel: 'web') => Promise<ManualSyncResult>
 type ListCredentials = (direction: ManualSyncInput['direction'], signal: AbortSignal) => Promise<{ entries: string[] }>
 type ListSettings = (signal: AbortSignal) => Promise<ScopeListResult> | ScopeListResult
+export type ResolveRequest = { action: 'list' } | { choices: ConflictChoice[]; confirmation?: string }
+export type RunResolve = (input: ResolveRequest, signal: AbortSignal) => Promise<ManualSyncResult | { differences: ConflictDifference[] }>
 
 export function registerSyncRoute(webServer: { register(route: SyncRoute): () => void },
   runSync: RunWebSync, autoStatus?: () => string, listCredentials?: ListCredentials,
-  listSettings?: ListSettings) {
+  listSettings?: ListSettings, runResolve?: RunResolve) {
   return webServer.register({
     kind: 'exact', path: PATH, auth: 'required',
     async handler(req, res) {
@@ -72,6 +76,20 @@ export function registerSyncRoute(webServer: { register(route: SyncRoute): () =>
         const scope = input && typeof input === 'object' && 'scope' in input ? input.scope : undefined
         const action = input && typeof input === 'object' && 'action' in input ? input.action : undefined
         const selection = input && typeof input === 'object' && 'selection' in input ? input.selection : undefined
+        if (direction === 'resolve' && runResolve) {
+          const choices = input && typeof input === 'object' && 'choices' in input ? input.choices : undefined
+          if (scope !== undefined || selection !== undefined || (confirmation !== undefined &&
+              (typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)))) {
+            return json(res, 400, { error: '逐项同步请求格式无效。' })
+          }
+          if (action === 'list' && choices === undefined && confirmation === undefined && size <= MAX_BODY_BYTES) {
+            return json(res, 200, await runResolve({ action: 'list' }, cancellation.signal))
+          }
+          if (action !== undefined || !Array.isArray(choices) || !choices.length || !choices.every(isConflictChoice)) {
+            return json(res, 400, { error: '逐项同步请求格式无效。' })
+          }
+          return json(res, 200, await runResolve({ choices, confirmation }, cancellation.signal))
+        }
         if ((direction !== 'push' && direction !== 'pull') ||
             (scope !== undefined && scope !== 'settings' && scope !== 'credentials') ||
             (action !== undefined && action !== 'list') ||

@@ -7,6 +7,7 @@ import type { ConfigChange, ConfigForm, Credentials, CredentialStatus } from './
 import { scopeSourceLabel } from './locales.ts'
 import type { RemoteStatus, ScopeSource, Translate } from './locales.ts'
 import { SelectionTree } from './SelectionTree.ts'
+import { ConflictPanel } from './ConflictPanel.ts'
 import type { TreeEntry } from './SelectionTree.ts'
 import { prefix, styles } from './styles.ts'
 
@@ -155,6 +156,9 @@ function SettingRow({ id, label, hint, state, input }: SettingRowProps) {
 
 export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials }: SyncPanelProps) {
   const [pending, setPending] = useState<Pending | null>(null)
+  const [auxPending, setAuxPending] = useState(false)
+  const [auxVersion, setAuxVersion] = useState(0)
+  const auxBusy = useRef(false)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [picker, setPicker] = useState<CredentialPicker | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
@@ -290,7 +294,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
 
   async function saveAddress(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!configForm || !address || !snapshot?.writable || addressBusy || active.current || !dirty) return
+    if (!configForm || !address || !snapshot?.writable || addressBusy || active.current || auxBusy.current || !dirty) return
     setSaving(true)
     setAddressStatus(null)
     setPreview(null)
@@ -363,7 +367,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
    * 所以这里不再区分「先列凭据再挑」的旧流程。
    */
   async function request(intent: PreviewRequest | Preview) {
-    if (active.current || addressBusy || dirty || !address?.url) return
+    if (active.current || auxBusy.current || addressBusy || dirty || !address?.url) return
     if ('confirmation' in intent && intent !== preview) return
     const { scope, direction } = intent
     const target = { scope, direction }
@@ -411,7 +415,8 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
   }
 
   function start(event: MouseEvent<HTMLButtonElement>, target: SyncTarget) {
-    if (active.current) return
+    if (active.current || auxBusy.current) return
+    setAuxVersion(value => value + 1)
     previewButton.current = event.currentTarget
     void request({ scope: 'settings', direction: target.direction })
   }
@@ -421,8 +426,28 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     setFeedback(null)
     previewButton.current?.focus()
   }
+
+  function beginAux() {
+    if (active.current || auxBusy.current || addressBusy || dirty || !address?.url ||
+        configForm?.getSnapshot().revision !== snapshot?.revision) return false
+    auxBusy.current = true
+    setAuxPending(true)
+    setPreview(null)
+    setFeedback(null)
+    return true
+  }
+  function endAux() {
+    auxBusy.current = false
+    if (mounted.current) setAuxPending(false)
+  }
+  function refreshAfterAux() {
+    if (!mounted.current) return
+    setScopeList(undefined)
+    setEntriesError(null)
+    setEntriesAttempt(value => value + 1)
+  }
   const readOnly = !address || !snapshot?.writable
-  const fieldDisabled = readOnly || Boolean(addressBusy || pending)
+  const fieldDisabled = readOnly || Boolean(addressBusy || pending || auxPending)
   const passwordDisabled = fieldDisabled || !credentials || credentialInfo?.[ref]?.writable === false
   const passwordHint = !credentials || credentialInfo?.[ref]?.writable === false ? 'passwordUnavailable' : 'passwordHint'
 
@@ -431,7 +456,10 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     return info ? { configured: info.configured, label: t(info.configured ? 'configured' : 'notConfigured') } : undefined
   }
 
-  const syncDisabled = !address?.url || dirty || Boolean(addressBusy || pending)
+  const syncDisabled = !address?.url || dirty || Boolean(addressBusy || pending || auxPending)
+  const auxProps = { locale: t('title') === '同步配置' ? 'zh' : 'en', disabled: syncDisabled,
+    begin: beginAux, end: endAux, onComplete: refreshAfterAux }
+  const auxKey = JSON.stringify([snapshot?.revision, address?.url, address?.username, ref, keyRef, credentialGeneration, auxVersion])
   const actionButton = { type: 'button', variant: 'outline', size: 'sm' } as const
 
   function syncProgress(scope: Scope) {
@@ -522,7 +550,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         h('section', { className: `${prefix}__preview`, 'aria-labelledby': `${prefix}-scope` },
           h('div', { className: `${prefix}__scope-heading` },
             h('h4', { id: `${prefix}-scope` }, t('syncScope')),
-            h(Button, { ...actionButton, disabled: Boolean(addressBusy || pending) || (!scopeList && !entriesError),
+            h(Button, { ...actionButton, disabled: Boolean(addressBusy || pending || auxPending) || (!scopeList && !entriesError),
               onClick: () => { setScopeList(undefined); setEntriesError(null); setEntriesAttempt(value => value + 1) },
             }, t(entriesError || scopeList?.remoteStatus === 'unavailable' ? 'retry' : 'scopeRefresh')),
           ),
@@ -552,7 +580,7 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
         ),
         h('div', { className: `${prefix}__actions` },
           h(Button, { type: 'submit', variant: 'primary', size: 'sm', disabled: fieldDisabled || !dirty }, t(saving ? 'saving' : 'save')),
-          (dirty || addressStatus?.error) && h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: Boolean(addressBusy || pending), onClick: resetDraft }, t(addressStatus?.error ? 'reloadAddress' : 'discard')),
+          (dirty || addressStatus?.error) && h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: Boolean(addressBusy || pending || auxPending), onClick: resetDraft }, t(addressStatus?.error ? 'reloadAddress' : 'discard')),
           address && readOnly && h('span', { className: `${prefix}__hint` }, t('readOnly')),
           dirty && !addressStatus?.error && h('span', { className: `${prefix}__hint` }, t('dirtyAddress')),
         ),
@@ -563,5 +591,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
       ),
     ),
     settingsActions(),
+    h(ConflictPanel, { key: auxKey, ...auxProps }),
   )
 }

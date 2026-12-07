@@ -9,6 +9,8 @@ import { requireFileVersion } from './webdav.ts'
 import type { RemoteSnapshot, SnapshotTransport } from './webdav.ts'
 import { baselineDigest, baselineScope, decodeBaseline, EMPTY_BASELINE, encodeBaseline } from './baseline-store.ts'
 import type { Baseline, BaselineEntry, BaselineStore, BaselineValue } from './baseline-store.ts'
+import { createConflictPlan } from './conflict-plan.ts'
+import type { ConflictChoice, ConflictDifference } from './conflict-plan.ts'
 
 /** 本机补丁文件的读写入口：读回每条目当前 config，按条目写回合并后的 config。 */
 export interface PatchAccess {
@@ -23,7 +25,13 @@ export interface ManualSyncInput {
   selection?: readonly string[]
 }
 
-export type SyncInput = ManualSyncInput | { direction: 'auto'; confirmation?: string }
+export interface ResolveSyncInput {
+  direction: 'resolve'
+  action?: 'list'
+  choices?: readonly ConflictChoice[]
+  confirmation?: string
+}
+export type SyncInput = ManualSyncInput | { direction: 'auto'; confirmation?: string } | ResolveSyncInput
 export type SyncChannel = 'web' | 'auto'
 
 export interface ManualSyncResult {
@@ -53,6 +61,8 @@ export interface SyncOptions {
   retainRemote?: Filter
   /** 过滤规则中除 localOnly 外可能变化的部分，例如设置接口声明的秘密路径清单。须为稳定 JSON 数据。 */
   baselineFilterIdentity?: unknown
+  /** 整块替换不得覆盖尚未设置的受保护子键。 */
+  isProtected?: (id: string, path: readonly string[]) => boolean
   signal?: AbortSignal
   channel?: SyncChannel
   checkActive?: () => void
@@ -348,11 +358,13 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
   }
 
   function sync(options: SyncOptions & ManualSyncInput): Promise<ManualSyncResult>
-  function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult>
-  async function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult> {
+  function sync(options: SyncOptions & { direction: 'auto' }): Promise<AutoSyncResult>
+  function sync(options: SyncOptions & ResolveSyncInput): Promise<ManualSyncResult | { differences: ConflictDifference[] }>
+  function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult | { differences: ConflictDifference[] }>
+  async function sync(options: SyncOptions & SyncInput): Promise<ManualSyncResult | AutoSyncResult | { differences: ConflictDifference[] }> {
     const { direction, confirmation, url, username, transport, key, localOnly = [], filter = identity, retainRemote = filter,
       baselineFilterIdentity, signal, channel = 'web', checkActive, credentials, pendingCredentials } = options
-    if (!['push', 'pull', 'auto'].includes(direction)) throw new SyncError('请选择上传或下载。')
+    if (!['push', 'pull', 'auto', 'resolve'].includes(direction)) throw new SyncError('请选择上传、下载或逐项同步。')
     if (busy.current) throw new SyncError('上一轮同步还在运行。请等它结束后重新预览。')
     busy.current = true
     try {
@@ -367,6 +379,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       const retained = filterAll(rawRemote, retainRemote)
       const savedCredentials = decoded?.credentials ?? emptyCredentials()
       const excluded = [...excludedPaths(rawLocal, local), ...excludedPaths(rawRemote, saved)]
+      const conflictPlan = direction === 'resolve' ? createConflictPlan({ local, remote: saved, rawLocal, rawRemote,
+        protectedPaths: excluded, isProtected: options.isProtected }) : undefined
+      if (direction === 'resolve' && options.action === 'list') return { differences: conflictPlan!.differences }
       const scope = baselineScope(key, url, username, localOnly, baselineFilterIdentity)
       let document: string | null
       try { document = await store.read() } catch {
@@ -409,6 +424,46 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         currentRemote = next
         observe()
         await persist()
+      }
+      if (direction === 'resolve') {
+        const { push, pull } = conflictPlan!.resolve(options.choices)
+        const changes = [...pull, ...push]
+        const names = changes.map(changeId)
+        const token = createHmac('sha256', confirmationSecret)
+          .update(JSON.stringify([channel, direction, scope, [...rawLocal].sort(), [...local].sort(), push, pull, remote?.etag ?? null]))
+          .update(remote?.bytes ?? Buffer.alloc(0)).digest('hex')
+        if (!confirmation) {
+          const lines = [`将上传 ${push.length} 项、下载 ${pull.length} 项配置；未选择的差异保持原状。`,
+            ...push.length ? ['上传：', ...summarize(push)] : [], ...pull.length ? ['下载：', ...summarize(pull)] : [],
+            warning, '请确认后再应用。']
+          return { summary: lines.filter(Boolean).join('\n'), changed: names, applied: [], confirmation: token }
+        }
+        if (confirmation !== token) throw new SyncError('本机配置或远端文件已变化。请重新读取差异并预览。')
+        if (push.length) requireFileVersion(remote)
+        checkActive?.()
+        observe()
+        await prepare(changes)
+        const applied: string[] = []
+        if (pull.length) {
+          const outcome = await applyPull(pull, rawLocal, onPull, signal, checkActive)
+          applied.push(...outcome.applied)
+          if (outcome.failure || outcome.skipped.length) {
+            return { changed: names, applied, summary: `逐项同步下载未完成，未执行上传。已应用 ${applied.length} 项。${outcome.failure?.reason ?? '请重新读取差异。'}${warning}` }
+          }
+        }
+        if (push.length) {
+          try {
+            signal?.throwIfAborted()
+            checkActive?.()
+            const merged = mergeChanges(retained, push)
+            await transport.write(encodeSnapshot({ entries: merged, credentials: savedCredentials }, key), remote)
+            applied.push(...push.map(changeId))
+            await onPush(merged)
+          } catch (error) {
+            return { changed: names, applied, summary: `逐项同步上传未完成。已确认应用 ${applied.length} 项。${error instanceof SyncError ? error.message : '请重新读取差异。'}${warning}` }
+          }
+        }
+        return { changed: names, applied, summary: `已上传 ${push.length} 项、下载 ${pull.length} 项配置。${warning}` }
       }
       if (direction === 'auto') {
         if (!remote) return { summary: warning + '远端还没有配置快照。请先在一台设备上传。', changed: [], applied: [] }
