@@ -14,6 +14,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import type { TestContext } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { LocalCredentialProvider } from '@deepseek-ai/dsh-credentials-local'
 import type { SyncRoute } from '../src/web.ts'
@@ -22,6 +23,8 @@ import { decodeSnapshot, encodeSnapshot, emptyCredentials } from '../src/snapsho
 import { buildScopeList } from '../src/scope-list.ts'
 import type { ScopeListResult } from '../src/scope-list.ts'
 import type { PatchConfig } from '../src/patch-view.ts'
+import { openTestStorage } from './storage-fixture.ts'
+import { syncDomainNames } from '../src/storage.ts'
 
 const key = Buffer.alloc(32, 7)
 const remoteUrl = 'https://dav.example.test/dsh/'
@@ -37,18 +40,21 @@ interface Harness {
   dispose(): Promise<void>
 }
 
-/** 假宿主：仅提供插件要用的三个服务，配置补丁里放一条两个键的条目。 */
-async function harness(sync: { url?: string; localOnly?: string[] } = {}, filename?: string,
+/** 假宿主：配置编辑器为测试替身，插件状态用真正的 DSH 领域服务。 */
+async function harness(t: TestContext, sync: { url?: string; localOnly?: string[] } = {}, filename?: string,
   configs?: Map<string, PatchConfig>, documentPath?: string, inherited?: Map<string, PatchConfig>): Promise<Harness> {
   const ctx = new Context()
-  for (const name of ['settings', 'configEditor', 'webServer', 'credentials']) ctx.provide(name)
+  const storage = await openTestStorage(t)
+  const patchPath = documentPath ?? join(storage.root, 'cordis.patch.yml')
+  for (const name of ['settings', 'configEditor', 'webServer', 'credentials', 'storageDomain']) ctx.provide(name)
+  ctx.set('storageDomain', storage.facility)
   const credentialProvider = { resolve: async () => ({ value: key.toString('hex'), source: 'test' }) }
   // 只模拟提供者的身份和连接密钥解析；同步读写仍走真实的临时凭据文件。
   ctx.set('credentials', filename ? Object.assign(Object.create(LocalCredentialProvider.prototype),
     credentialProvider, { config: { path: filename } }) : credentialProvider)
   ctx.set('settings', { describe: () => [{ ns: 'demo', secrets: [{ path: ['secret'] }] }] })
   ctx.set('configEditor', {
-    documentPath,
+    documentPath: patchPath,
     configuration: () => configs ? [...configs].map(([id, override]) => ({ entry: { options: { id } }, override })) :
       [{ entry: { options: { id: 'demo' } }, override: { enabled: true, name: 'demo-name',
       secret: 'local-secret', computed: { __jsExpr: 'local-expression' } } }],
@@ -66,7 +72,7 @@ async function harness(sync: { url?: string; localOnly?: string[] } = {}, filena
       return () => { route = undefined }
     },
   })
-  ctx.plugin(plugin, { sync })
+  const fiber = ctx.plugin(plugin, { sync })
   for (let attempt = 0; attempt < 100 && route === undefined; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 10))
   }
@@ -78,6 +84,7 @@ async function harness(sync: { url?: string; localOnly?: string[] } = {}, filena
   const address = server.address()
   assert.ok(address && typeof address !== 'string')
   const url = `http://127.0.0.1:${address.port}${(route as SyncRoute).path}`
+  let disposed = false
 
   return {
     async post(body) {
@@ -89,16 +96,20 @@ async function harness(sync: { url?: string; localOnly?: string[] } = {}, filena
       return { status: response.status, body: await response.json() }
     },
     async dispose() {
+      if (disposed) return
+      disposed = true
       await new Promise<void>((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve())
         server.closeAllConnections()
       })
+      await fiber.dispose()
+      for (const name of Object.values(syncDomainNames(patchPath))) assert.equal(storage.facility.get(name), undefined)
     },
   }
 }
 
 test('没有地址和密钥也能列出同步范围', async t => {
-  const host = await harness()
+  const host = await harness(t)
   t.after(() => host.dispose())
   const reply = await host.post({ direction: 'push', scope: 'settings', action: 'list' })
   assert.equal(reply.status, 200)
@@ -107,7 +118,7 @@ test('没有地址和密钥也能列出同步范围', async t => {
 })
 
 test('预览上传仍然要求先保存 WebDAV 地址', async t => {
-  const host = await harness()
+  const host = await harness(t)
   t.after(() => host.dispose())
   const reply = await host.post({ direction: 'push', scope: 'settings' })
   assert.equal(reply.status, 422)
@@ -129,7 +140,7 @@ test('读取远端快照时合并两端键、保留规则并隐藏秘密值，�
     calls++
     return new Response(bytes, { status: 200 })
   })
-  const host = await harness({ url: remoteUrl, localOnly: ['demo:remoteOnly', 'missing-plugin', 'removed'] })
+  const host = await harness(t, { url: remoteUrl, localOnly: ['demo:remoteOnly', 'missing-plugin', 'removed'] })
   t.after(() => host.dispose())
   const reply = await host.post(listRequest)
   assert.equal(reply.status, 200)
@@ -154,7 +165,7 @@ test('WebDAV 读取失败或解密失败仍返回本机清单并说明原因，�
     assert.equal(options?.method, 'GET')
     return response()
   })
-  const host = await harness({ url: remoteUrl, localOnly: ['demo:remoteOnly'] })
+  const host = await harness(t, { url: remoteUrl, localOnly: ['demo:remoteOnly'] })
   t.after(() => host.dispose())
   for (const status of [503, 200, 404]) {
     response = () => new Response(status === 200 ? 'invalid snapshot' : null, { status })
@@ -198,7 +209,7 @@ test('本机独有凭据按同步范围上传，排除项留在本机', async t 
     writes++
     return new Response(null, { status: 201 })
   })
-  const host = await harness({ url: remoteUrl, localOnly: ['credentials:EXCLUDED'] }, filename)
+  const host = await harness(t, { url: remoteUrl, localOnly: ['credentials:EXCLUDED'] }, filename)
   t.after(() => host.dispose())
   const list = (await host.post(listRequest)).body as ScopeListResult
   assert.equal(list.localCredentialsAvailable, true)
@@ -235,9 +246,9 @@ test('宿主经网页预览和确认传播最后一个 provider 的删除', asyn
     writes++
     return new Response(null, { status: 204 })
   })
-  const upload = await harness({ url: remoteUrl }, undefined, source)
+  const upload = await harness(t, { url: remoteUrl }, undefined, source)
   t.after(() => upload.dispose())
-  const download = await harness({ url: remoteUrl, localOnly: ['demo:machine'] }, undefined, target)
+  const download = await harness(t, { url: remoteUrl, localOnly: ['demo:machine'] }, undefined, target)
   t.after(() => download.dispose())
   const deleted = ['demo:providers.old.baseUrl', 'demo:providers.old.models']
   for (const [host, direction] of [[upload, 'push'], [download, 'pull']] as const) {
@@ -275,7 +286,7 @@ test('网页逐项同步可以同时上传一个键、下载另一个键，仅�
     writes++
     return new Response(null, { status: 204 })
   })
-  const host = await harness({ url: remoteUrl, localOnly: ['demo:machine'] }, undefined, local)
+  const host = await harness(t, { url: remoteUrl, localOnly: ['demo:machine'] }, undefined, local)
   t.after(() => host.dispose())
   const before = structuredClone(local.get('demo'))
   const list = await host.post({ direction: 'resolve', action: 'list' })
@@ -316,7 +327,7 @@ test('真实宿主接口先备份上传和下载，随后通过预览确认恢�
     bytes = Buffer.from(options!.body as Uint8Array); writes++
     return new Response(null, { status: 204 })
   })
-  const host = await harness({ url: remoteUrl }, undefined, configs, join(directory, 'cordis.patch.yml'))
+  const host = await harness(t, { url: remoteUrl }, undefined, configs, join(directory, 'cordis.patch.yml'))
   t.after(() => host.dispose())
   const list = async () => {
     const reply = await host.post({ direction: 'restore', action: 'list' })
@@ -359,6 +370,8 @@ test('真实宿主接口先备份上传和下载，随后通过预览确认恢�
   assert.deepEqual(history.local.map(record => record.direction), ['restore', 'pull', 'restore', 'push'])
   assert.deepEqual(history.remote.map(record => record.direction), ['restore', 'push'])
   assert.doesNotMatch(JSON.stringify(history), /fake-secret|unrelated/)
+  // 在官方存储设施仍然挂载时卸载插件，确认它自己释放三份数据句柄。
+  await host.dispose()
 })
 
 test('下载非空配置与宿主继承值相同时明确拒绝，不建立虚假的基准', async t => {
@@ -370,7 +383,7 @@ test('下载非空配置与宿主继承值相同时明确拒绝，不建立虚�
     assert.equal(options?.method, 'GET')
     return new Response(bytes, { status: 200, headers: { etag: '"v1"' } })
   })
-  const host = await harness({ url: remoteUrl }, undefined, configs, undefined, new Map([['demo', { value: 1 }]]))
+  const host = await harness(t, { url: remoteUrl }, undefined, configs, undefined, new Map([['demo', { value: 1 }]]))
   t.after(() => host.dispose())
   const preview = await host.post({ direction: 'pull' })
   const result = await host.post({ direction: 'pull', confirmation: (preview.body as { confirmation: string }).confirmation })

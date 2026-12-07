@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
-import { createBackupStore } from '../src/backup-store.ts'
+import { backupDomainSpec, createBackupStore } from '../src/backup-store.ts'
 import type { BackupInput } from '../src/backup-store.ts'
 import { createRestore } from '../src/restore.ts'
 import type { RestoreOptions, RestoredChange } from '../src/restore.ts'
@@ -13,6 +13,7 @@ import type { SnapshotCredentials } from '../src/snapshot.ts'
 import { stripExpressions, stripPaths } from '../src/patch-view.ts'
 import type { PatchConfig } from '../src/patch-view.ts'
 import type { RemoteSnapshot, SnapshotTransport } from '../src/webdav.ts'
+import { openTestStorage } from './storage-fixture.ts'
 
 const key = Buffer.alloc(32, 23)
 const scope = JSON.stringify(['https://example.test/sync/dsh-settings.bin', ''])
@@ -22,7 +23,8 @@ const snapshot = (entries: Record<string, PatchConfig>, credentials: SnapshotCre
 async function fixture(t: TestContext, backup: BackupInput, local: Record<string, PatchConfig> = {}, remote: Buffer | null = null) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'dsh-settings-restore-test-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
-  const store = createBackupStore(join(directory, 'backups'))
+  const { facility } = await openTestStorage(t)
+  const store = createBackupStore(await facility.open(backupDomainSpec('restore_backups')))
   const { id: backupId } = await store.save(key, scope, backup)
   const files = new Map(Object.entries(structuredClone(local)))
   const written: string[] = []

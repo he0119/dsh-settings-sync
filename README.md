@@ -5,6 +5,7 @@
 ## 安装
 
 需要 DSH `0.2.3-alpha.3` 及以上，两台设备各装一次。
+需要启用 DSH 官方领域存储服务 `storageDomain`（默认基础组合已包含）；自定义组合也必须提供此服务。
 
 ```sh
 npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
@@ -100,7 +101,7 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 如果相关内容已被后续修改、超出同步范围或无法安全预览，拒绝恢复，不覆盖新改动。首次上传没有旧快照，
 不能通过恢复删除整个远端文件。首次创建的凭据文件恢复为空凭据文档。
 
-备份使用同步密钥加密，只存本机配置文件旁的私有目录，不上传；最多保留最近 20 条，合计 16 MiB，
+备份使用同步密钥加密，只存本机官方领域存储，不上传；最多保留最近 20 条，合计 16 MiB（加密字节数），
 单条不超过 2 MiB。换密钥后旧备份需使用原密钥才能打开。恢复前会清除自动同步基准；建议先关闭自动同步。
 
 ### 同步历史
@@ -110,6 +111,15 @@ npx @deepseek-ai/dsh@alpha plugin --profile web add @he0119/dsh-settings-sync
 每个同步目标的本机历史和远端历史分别保留最近 100 条，最多 64 KiB；快照空间不足时优先缩减历史，
 不阻止配置与凭据上传。旧版快照可能没有历史，旧版客户端再次上传也可能丢失远端历史。
 本机历史只存元数据，不存配置值或凭据名称、内容；无法保存时提示原因，不影响已经写入的结果。
+
+### 本机状态存储
+
+比较基准、备份、设备标识和历史都由 DSH 的官方 `storageDomain` 管理，彼此独立并按 profile 配置文件路径
+的摘要隔离。默认 JSON 后端由 DSH 存在 `${DSH_HOME}/storages/`（未设置 `DSH_HOME` 时为 `~/.dsh/storages/`），
+文件名为 `settings_sync_baseline_<摘要>.json`、`settings_sync_backups_<摘要>.json`、
+`settings_sync_history_<摘要>.json`。若 DSH 配置了其他存储后端，实际位置由该后端决定。
+基准或备份不可用时停止相应同步写入；历史不可用只提示，不影响写入。换 profile 路径会建立独立状态，
+不会沿用旧比较基准。远端快照和本机配置、凭据的格式不变。
 
 ## 开发
 

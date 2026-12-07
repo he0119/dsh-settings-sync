@@ -1,23 +1,22 @@
-import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
+import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import { z } from 'zod'
 import { createHmac, randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
-import { lstat, mkdir, open } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
 
 /** 单个同步目标最多保留这些最近记录；本机和远端分别计数。 */
 export const MAX_HISTORY_RECORDS = 100
 export const MAX_HISTORY_BYTES = 64 * 1024
 export const MAX_HISTORY_RECORD_BYTES = 16 * 1024
 export const MAX_HISTORY_CHANGES = 256
+// 沿用原有快照及单目标历史的字节预算。
 const FILE_OVERHEAD = Buffer.byteLength(JSON.stringify({ version: 1, records: [] })) - 2
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const ENTRY = /^[A-Za-z0-9_@][A-Za-z0-9_@/.-]{0,99}$/
 const TARGET = /^[a-f0-9]{64}$/
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u
-const UTF8 = new TextDecoder('utf-8', { fatal: true })
 const READ_WARNING = '本机同步历史损坏或无法读取。配置与凭据不受影响。'
-const WRITE_WARNING = '本机同步历史未保存。请检查历史文件及其权限；同步结果不受影响。'
+const WRITE_WARNING = '本机同步历史未保存。请检查本机历史存储；同步结果不受影响。'
 const DEVICE_WARNING = '本机设备标识损坏或无法读取，本轮无法记录同步历史。'
 export const REMOTE_HISTORY_WARNING = '远端同步历史格式无效，已忽略历史；配置与凭据仍可同步。'
 
@@ -189,53 +188,37 @@ export function appendHistory(records: readonly HistoryRecord[], latest: History
   return fitHistory([latest, ...records.filter(item => item.id !== latest.id)])
 }
 
-/** 使用密钥区分目标，地址、用户名、密钥均不写入本机历史文件（包括文件名）。 */
+/** 使用密钥区分目标，地址、用户名、密钥均不写入本机历史存储（包括记录键）。 */
 export function historyTarget(url: string, username: string | undefined, key: Uint8Array): string {
   return createHmac('sha256', key).update('dsh-settings-sync/history-target/1\n')
     .update(JSON.stringify([url, username ?? ''])).digest('hex')
 }
 
-async function statIfPresent(filename: string) {
-  try { return await lstat(filename) } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
+const deviceStateSchema = z.strictObject({ id: z.string().regex(UUID).nullable() })
+// 本机与远端使用同一套严格校验，包含每条及每目标的字节限制。
+const historyRowSchema = z.strictObject({
+  records: z.custom<HistoryRecord[]>(value => {
+    try { parseHistory(value); return true } catch { return false }
+  }),
+})
+
+export function historyDomainSpec(name: string) {
+  return defineDomain({
+    name, version: 1,
+    global: { schema: deviceStateSchema, initial: { id: null } },
+    tables: { records: domainTable(historyRowSchema) },
+  })
 }
 
-/** 私有目录及普通文件；历史不可用时只返回通用警告。 */
-function privateMode(mode: number) {
-  return process.platform === 'win32' || (mode & 0o077) === 0
-}
+type HistoryDomain = Domain<ReturnType<typeof historyDomainSpec>>
 
-function privateFile(stat: { mode: number; uid: number; nlink: number; isFile(): boolean }) {
-  return stat.isFile() && stat.nlink === 1 && privateMode(stat.mode) &&
-    (process.platform === 'win32' || stat.uid === process.getuid?.())
-}
-
-/** 锁文件只有进程号；拒绝链接、非普通文件和超长内容，避免读错文件。 */
-async function checkLock(filename: string) {
-  const stat = await statIfPresent(`${filename}.lock`)
-  if (stat && (!privateFile(stat) || stat.size > 64)) throw new Error()
-}
-
-async function readPrivateFile(filename: string, maxBytes: number): Promise<unknown> {
-  const before = await statIfPresent(filename)
-  if (!before) return undefined
-  if (!privateFile(before)) throw new Error()
-  const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
-  try {
-    // 原子替换期间新文件也可能在 lstat 之后出现，所以不要求 inode 相等。
-    const after = await handle.stat()
-    if (!privateFile(after) || after.size > maxBytes) throw new Error()
-    const bytes = Buffer.alloc(maxBytes + 1)
-    let length = 0
-    while (length < bytes.length) {
-      const { bytesRead } = await handle.read(bytes, length, bytes.length - length, length)
-      if (!bytesRead) break
-      length += bytesRead
-    }
-    if (length > maxBytes) throw new Error()
-    return JSON.parse(UTF8.decode(bytes.subarray(0, length))) as unknown
-  } finally { await handle.close() }
+// Domain 的 update 要求记录已存在，global 也没有 update；首次写入及后续追加
+// 因此共用一条按 domain 实例排队的写入链，多个 HistoryStore 不会互相覆盖。
+const writes = new WeakMap<HistoryDomain, Promise<void>>()
+function enqueue<T>(domain: HistoryDomain, work: () => Promise<T>): Promise<T> {
+  const result = (writes.get(domain) ?? Promise.resolve()).then(work)
+  writes.set(domain, result.then(() => {}, () => {}))
+  return result
 }
 
 function deviceName(label: string | undefined, id: string) {
@@ -250,72 +233,38 @@ export interface HistoryStore {
   append(target: string, latest: HistoryRecord): Promise<{ warning?: string }>
 }
 
-/** 设备标识保存在本机，读取历史不联网。损坏文件原样保留，不拦截配置和凭据同步。 */
-export function createHistoryStore(directory: string, label?: string): HistoryStore {
-  const root = resolve(directory)
-  const deviceFile = join(root, 'device.json')
-  async function checkDirectory(create: boolean) {
-    const parents: string[] = []
-    for (let path = root; dirname(path) !== path; path = dirname(path)) parents.push(path)
-    for (const path of parents.reverse()) {
-      let stat = await statIfPresent(path)
-      if (!stat) {
-        if (!create) return false
-        try { await mkdir(path, { mode: 0o700 }) } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-        }
-        stat = await lstat(path)
-      }
-      if (!stat.isDirectory() || (path === root && (!privateMode(stat.mode) ||
-          (process.platform !== 'win32' && stat.uid !== process.getuid?.())))) throw new Error()
-    }
-    return true
-  }
-  function targetFile(target: string) {
+/** 设备标识和历史交由官方存储服务保存；损坏或写入失败不拦截配置和凭据同步。 */
+export function createHistoryStore(domain: HistoryDomain, label?: string): HistoryStore {
+  function readRecords(target: string): HistoryRecord[] {
     if (!TARGET.test(target)) throw new Error()
-    return join(root, `history-${target}.json`)
-  }
-  async function readRecords(filename: string) {
-    const value = await readPrivateFile(filename, MAX_HISTORY_BYTES)
-    if (value === undefined) return []
-    if (!object(value) || !only(value, ['version', 'records']) || value.version !== 1) throw new Error()
-    return parseHistory(value.records)
+    const value = domain.table('records').get(target)
+    return value === undefined ? [] : historyRowSchema.parse(value).records
   }
   return {
     async device() {
       try {
-        await checkDirectory(true)
-        await checkLock(deviceFile)
-        return await withFileLock(deviceFile, async () => {
-          const saved = await readPrivateFile(deviceFile, 1024)
-          let id: string
-          if (saved === undefined) {
-            id = randomUUID()
-            await writeFileAtomic(deviceFile, JSON.stringify({ version: 1, id }), { mode: 0o600, dirMode: 0o700 })
-          } else {
-            if (!object(saved) || !only(saved, ['version', 'id']) || saved.version !== 1 || !uuid(saved.id)) throw new Error()
-            id = saved.id
-          }
+        return await enqueue(domain, async () => {
+          const saved = deviceStateSchema.parse(domain.global.get())
+          const id = saved.id ?? randomUUID()
+          if (saved.id === null) await domain.global.set({ id })
           return { device: { id, name: deviceName(label, id) } }
         })
       } catch { return { warning: DEVICE_WARNING } }
     },
     async read(target) {
       try {
-        const filename = targetFile(target)
-        return { records: await checkDirectory(false) ? await readRecords(filename) : [] }
+        // 官方表返回内存中的对象；与以前读文件一样，交给调用者独立副本。
+        return { records: structuredClone(readRecords(target)) }
       } catch { return { records: [], warning: READ_WARNING } }
     },
     async append(target, latest) {
       try {
-        const filename = targetFile(target)
-        if (!record(latest)) throw new Error()
-        await checkDirectory(true)
-        await checkLock(filename)
-        await withFileLock(filename, async () => {
-          const existing = await readRecords(filename)
-          const next = appendHistory(existing, latest)
-          await writeFileAtomic(filename, JSON.stringify({ version: 1, records: next }), { mode: 0o600, dirMode: 0o700 })
+        if (!TARGET.test(target) || !record(latest)) throw new Error()
+        const copy = structuredClone(latest)
+        await enqueue(domain, async () => {
+          // 官方 domain 在打开时校验数据，写入前由声明方保证值符合 schema。
+          const next = historyRowSchema.parse({ records: appendHistory(readRecords(target), copy) })
+          await domain.table('records').put(target, next)
         })
         return {}
       } catch { return { warning: WRITE_WARNING } }

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
-import { chmod, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { appendHistory, createHistoryStore, historyTarget, makeHistoryRecord, MAX_HISTORY_BYTES,
+import { appendHistory, createHistoryStore, historyDomainSpec, historyTarget, makeHistoryRecord, MAX_HISTORY_BYTES,
   MAX_HISTORY_CHANGES, MAX_HISTORY_RECORD_BYTES, MAX_HISTORY_RECORDS, parseHistory } from '../src/history.ts'
 import type { HistoryDevice, HistoryRecord } from '../src/history.ts'
 import { decodeSnapshot, encodeSnapshot, emptyCredentials, MAX_SNAPSHOT_BYTES } from '../src/snapshot.ts'
+import { openTestStorage } from './storage-fixture.ts'
 
 const key = Buffer.alloc(32, 1)
 const url = 'https://dav.example.test/private-sync-target.bin'
@@ -21,11 +21,7 @@ const changes = [
 const device: HistoryDevice = { id: '26429eb8-a722-4398-a36f-9fdaefd7ac8a', name: '测试设备' }
 const makeRecord = () => makeHistoryRecord(device, { direction: 'push', result: 'success', changes })
 
-async function directory(t: { after(fn: () => Promise<void>): void }) {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-settings-sync-history-test-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  return root
-}
+const spec = historyDomainSpec('sync_history')
 
 // 模拟 v1 的独立写入器，直接构造历史字段不符合约定但密文完好的快照。
 const header = Buffer.from('DSH-settings-sync/1\n')
@@ -44,28 +40,45 @@ function rawDocument(bytes: Buffer) {
   return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(offset)), decipher.final()]).toString())
 }
 
-test('device identity is private, random and stable across restarts, with independent device names', async t => {
-  const root = await directory(t)
-  const first = createHistoryStore(join(root, 'one'), '笔记本')
-  const second = createHistoryStore(join(root, 'one'), '改名后')
-  const separate = createHistoryStore(join(root, 'two'), '台式机')
-  const [a, b, c] = await Promise.all([first.device(), second.device(), separate.device()])
-  assert.ok(a.device && b.device && c.device)
-  assert.equal(a.device.id, b.device.id)
-  assert.notEqual(a.device.id, c.device.id)
-  assert.equal(a.device.name, '笔记本')
-  assert.equal(b.device.name, '改名后')
-  assert.equal(c.device.name, '台式机')
-  assert.deepEqual(JSON.parse(await readFile(join(root, 'one', 'device.json'), 'utf8')), { version: 1, id: a.device.id })
-  if (process.platform !== 'win32') {
-    assert.equal((await stat(join(root, 'one'))).mode & 0o777, 0o700)
-    assert.equal((await stat(join(root, 'one', 'device.json'))).mode & 0o777, 0o600)
-  }
-})
+for (const backend of ['json', 'sqlite'] as const) {
+  test(`${backend}: device identity and per-target records survive backend restart; domains are isolated`, async t => {
+    const storage = await openTestStorage(t, { backend })
+    const domain = await storage.facility.open(spec)
+    assert.deepEqual(domain.global.get(), { id: null })
+    const first = createHistoryStore(domain, '笔记本')
+    const second = createHistoryStore(domain, '改名后')
+    const otherDomain = await storage.facility.open(historyDomainSpec('separate_sync_history'))
+    const separate = createHistoryStore(otherDomain, '台式机')
+    const [a, b, c] = await Promise.all([first.device(), second.device(), separate.device()])
+    assert.ok(a.device && b.device && c.device)
+    assert.match(a.device.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    assert.equal(a.device.id, b.device.id)
+    assert.notEqual(a.device.id, c.device.id)
+    assert.equal(a.device.name, '笔记本')
+    assert.equal(b.device.name, '改名后')
+    assert.equal(c.device.name, '台式机')
+    assert.deepEqual(domain.global.get(), { id: a.device.id })
+    const saved = makeRecord()
+    assert.deepEqual(await first.append(target, saved), {})
+    assert.deepEqual(await separate.read(target), { records: [] })
+    await storage.close()
+    const reopened = await openTestStorage(t, { backend, root: storage.root })
+    try {
+      const after = await reopened.facility.open(spec)
+      const store = createHistoryStore(after, '重启后')
+      assert.deepEqual(await store.device(), { device: { id: a.device.id, name: '重启后' } })
+      assert.deepEqual(await store.read(target), { records: [saved] })
+      const otherAfter = await reopened.facility.open(historyDomainSpec('separate_sync_history'))
+      assert.deepEqual(otherAfter.global.get(), { id: c.device.id })
+      assert.deepEqual(await createHistoryStore(otherAfter).read(target), { records: [] })
+    } finally { await reopened.close() }
+  })
+}
 
 test('history stores only successful key metadata and credential counts, isolated by target', async t => {
-  const root = await directory(t)
-  const store = createHistoryStore(root, '工作电脑')
+  const storage = await openTestStorage(t)
+  const domain = await storage.facility.open(spec)
+  const store = createHistoryStore(domain, '工作电脑')
   const identity = await store.device()
   assert.ok(identity.device)
   const counts = { added: 2, replaced: 1, name: 'fixture-private-credential-name', value: 'fixture-private-credential-value' }
@@ -77,19 +90,23 @@ test('history stores only successful key metadata and credential counts, isolate
   ])
   assert.deepEqual(saved.credentials, { added: 2, replaced: 1 })
   assert.deepEqual(await store.append(target, saved), {})
-  assert.deepEqual(await createHistoryStore(root).read(target), { records: [saved] })
+  assert.deepEqual(await createHistoryStore(domain).read(target), { records: [saved] })
   for (const other of [historyTarget('https://other.test/sync.bin', username, key), historyTarget(url, 'other', key),
     historyTarget(url, username, Buffer.alloc(32, 2))]) {
     assert.notEqual(other, target)
     assert.deepEqual(await store.read(other), { records: [] })
   }
-  const file = join(root, `history-${target}.json`)
-  const text = await readFile(file, 'utf8')
+  const text = await readFile(join(storage.root, 'json', `${spec.name}.json`), 'utf8')
   for (const forbidden of ['fixture-secret-value', 'fixture-private-credential', url, username, key.toString('hex')]) {
     assert.ok(!text.includes(forbidden))
   }
-  if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o777, 0o600)
-  assert.deepEqual((await readdir(root)).sort(), ['device.json', `history-${target}.json`].sort())
+  assert.deepEqual([...domain.table('records').entries()], [[target, { records: [saved] }]])
+  // 历史表的值和读出的历史都不应受调用者随后修改原记录的影响。
+  const original = structuredClone(saved)
+  saved.changes[0].path.push('mutated-input')
+  const read = await store.read(target)
+  read.records[0].changes[0].path.push('mutated-output')
+  assert.deepEqual(await store.read(target), { records: [original] })
 })
 
 test('partial and failed operations distinguish successful changes from attempted counts', () => {
@@ -110,15 +127,23 @@ test('partial and failed operations distinguish successful changes from attempte
   assert.deepEqual(parseHistory([restored, failed, partial]), [restored, failed, partial])
 })
 
-test('concurrent local appends do not lose any committed record or leave temporary files', async t => {
-  const root = await directory(t)
-  const first = createHistoryStore(root)
-  const second = createHistoryStore(root)
-  const records = Array.from({ length: 4 }, makeRecord)
-  assert.deepEqual(await Promise.all(records.map((record, i) => (i % 2 ? first : second).append(target, record))), [{}, {}, {}, {}])
-  assert.deepEqual(new Set((await first.read(target)).records.map(record => record.id)), new Set(records.map(record => record.id)))
-  assert.deepEqual(await readdir(root), [`history-${target}.json`])
-})
+for (const backend of ['json', 'sqlite'] as const) {
+  test(`${backend}: concurrent adapters do not lose committed records or replace the first device identity`, async t => {
+    const { facility } = await openTestStorage(t, { backend })
+    const domain = await facility.open(spec)
+    const stores = Array.from({ length: 10 }, () => createHistoryStore(domain))
+    const records = Array.from({ length: 20 }, makeRecord)
+    const [identities, results] = await Promise.all([
+      Promise.all(stores.map(store => store.device())),
+      Promise.all(records.map((record, i) => stores[i % stores.length].append(target, record))),
+    ])
+    assert.ok(identities.every(result => result.device && !result.warning))
+    assert.equal(new Set(identities.map(result => result.device!.id)).size, 1)
+    assert.deepEqual(domain.global.get(), { id: identities[0].device!.id })
+    assert.deepEqual(results, records.map(() => ({})))
+    assert.deepEqual((await stores[0].read(target)).records, [...records].reverse())
+  })
+}
 
 test('history is bounded by both record count and serialized bytes, with old records removed first', async t => {
   let records: HistoryRecord[] = []
@@ -132,59 +157,109 @@ test('history is bounded by both record count and serialized bytes, with old rec
   assert.ok(big[0].changes.length < MAX_HISTORY_CHANGES)
   assert.equal(big[0].changes.length + big[0].omittedChanges, many.length)
   assert.ok(Buffer.byteLength(JSON.stringify(big[0])) <= MAX_HISTORY_RECORD_BYTES)
-  const root = await directory(t)
-  const store = createHistoryStore(root)
+  const { facility } = await openTestStorage(t)
+  const domain = await facility.open(spec)
+  const store = createHistoryStore(domain)
+  const countTarget = historyTarget(url, 'count-limit', key)
+  await domain.table('records').put(countTarget, { records: ordered.slice(0, MAX_HISTORY_RECORDS).reverse() })
+  for (const item of ordered.slice(MAX_HISTORY_RECORDS)) assert.deepEqual(await store.append(countTarget, item), {})
+  assert.deepEqual((await store.read(countTarget)).records, records)
   for (const item of big) assert.deepEqual(await store.append(target, item), {})
   const saved = await store.read(target)
   assert.ok(saved.records.length < big.length)
   assert.deepEqual(saved.records[0], big.at(-1))
-  assert.ok((await stat(join(root, `history-${target}.json`))).size <= MAX_HISTORY_BYTES)
+  assert.ok(Buffer.byteLength(JSON.stringify({ version: 1, records: saved.records })) <= MAX_HISTORY_BYTES)
+  assert.deepEqual((await store.read(countTarget)).records, records)
 })
 
-test('corrupt local history and device identity do not throw or silently invent a new identity', async t => {
-  const root = await directory(t)
-  const store = createHistoryStore(root)
+test('domain schemas reject extra fields, invalid metadata and all history size limits', () => {
+  assert.ok(spec.global.schema.safeParse({ id: null }).success)
+  assert.ok(spec.global.schema.safeParse({ id: device.id }).success)
+  assert.equal(spec.global.schema.safeParse({ id: device.id, name: device.name }).success, false)
+  const schema = spec.tables.records.valueSchema
+  const record = makeRecord()
+  assert.ok(schema.safeParse({ records: [record] }).success)
+  const oversized = { ...record, changes: Array.from({ length: 100 }, (_, i) => ({ ...record.changes[0],
+    path: [`${i}-${'键'.repeat(100)}`] })) }
+  const large = Array.from({ length: 10 }, () => makeHistoryRecord(device, { direction: 'push', result: 'success',
+    changes: oversized.changes.map(change => ({ id: change.entryId, path: change.path, before: undefined, after: true })) }))
+  assert.ok(large.every(item => schema.safeParse({ records: [item] }).success))
+  assert.ok(Buffer.byteLength(JSON.stringify(large)) > MAX_HISTORY_BYTES)
+  for (const invalid of [
+    { records: [], secretValue: 'unexpected' },
+    { records: [{ ...record, device: { ...record.device, secretValue: 'unexpected' } }] },
+    { records: [{ ...record, changes: [{ ...record.changes[0], after: 'unexpected' }] }] },
+    { records: [{ ...record, result: 'failed' }] },
+    { records: [record, record] },
+    { records: Array.from({ length: MAX_HISTORY_RECORDS + 1 }, makeRecord) },
+    { records: [oversized] },
+    { records: large },
+  ]) assert.equal(schema.safeParse(invalid).success, false)
+})
+
+for (const backend of ['json', 'sqlite'] as const) {
+  test(`${backend}: invalid history and device state return generic warnings and fail schema validation on reopen`, async t => {
+    const storage = await openTestStorage(t, { backend })
+    const domain = await storage.facility.open(spec)
+    const store = createHistoryStore(domain)
+    const badRecord = { ...makeRecord(), privateValue: 'secret-looking-invalid-record' }
+    assert.match((await store.append(target, badRecord)).warning!, /未保存/)
+    assert.deepEqual(await store.read(target), { records: [] })
+    // 官方 domain 只在打开时校验，直接写坏值模拟损坏的持久状态。
+    const corrupt = { records: [badRecord] }
+    await domain.table('records').put(target, corrupt)
+    const read = await store.read(target)
+    assert.deepEqual(read.records, [])
+    assert.match(read.warning!, /损坏或无法读取/)
+    const append = await store.append(target, makeRecord())
+    assert.match(append.warning!, /未保存/)
+    assert.deepEqual(domain.table('records').get(target), corrupt)
+    assert.ok(!JSON.stringify({ read, append }).includes(badRecord.privateValue))
+    assert.match((await store.read('../secret')).warning!, /损坏或无法读取/)
+    assert.match((await store.append('../secret', makeRecord())).warning!, /未保存/)
+    // 另外一个 domain 的损坏设备标识不能被本轮悄悄替换。
+    const identitySpec = historyDomainSpec('corrupt_device')
+    const identityDomain = await storage.facility.open(identitySpec)
+    await identityDomain.global.set({ id: 'secret-looking-invalid-id' })
+    const identity = await createHistoryStore(identityDomain).device()
+    assert.equal(identity.device, undefined)
+    assert.match(identity.warning!, /设备标识/)
+    assert.deepEqual(identityDomain.global.get(), { id: 'secret-looking-invalid-id' })
+    assert.ok(!JSON.stringify(identity).includes('secret-looking-invalid-id'))
+    await storage.close()
+    const reopened = await openTestStorage(t, { backend, root: storage.root })
+    try {
+      await assert.rejects(reopened.facility.open(spec), { code: 'invalid-record' })
+      await assert.rejects(reopened.facility.open(identitySpec), { code: 'invalid-record' })
+    } finally { await reopened.close() }
+  })
+}
+
+test('a failed domain write returns only a generic warning and does not stop later history calls', async t => {
+  const { facility } = await openTestStorage(t)
+  const domain = await facility.open(spec)
+  const store = createHistoryStore(domain)
+  const secret = 'secret-looking-storage-error'
+  const globalWrite = t.mock.method(domain.global, 'set', async () => { throw new Error(secret) })
+  const failedIdentity = await store.device()
+  assert.equal(failedIdentity.device, undefined)
+  assert.match(failedIdentity.warning!, /设备标识/)
+  assert.deepEqual(domain.global.get(), { id: null })
+  globalWrite.mock.restore()
   assert.ok((await store.device()).device)
-  const filename = join(root, `history-${target}.json`)
-  const corrupt = '{secret-looking-invalid-json'
-  await writeFile(filename, corrupt, { mode: 0o600 })
-  const read = await store.read(target)
-  assert.deepEqual(read.records, [])
-  assert.match(read.warning!, /损坏或无法读取/)
-  const append = await store.append(target, makeRecord())
-  assert.match(append.warning!, /未保存/)
-  assert.equal(await readFile(filename, 'utf8'), corrupt)
-  await writeFile(filename, 'x'.repeat(MAX_HISTORY_BYTES + 1), { mode: 0o600 })
-  assert.match((await store.read(target)).warning!, /损坏或无法读取/)
-  const deviceFile = join(root, 'device.json')
-  await writeFile(deviceFile, '{}')
-  const identity = await store.device()
-  assert.equal(identity.device, undefined)
-  assert.match(identity.warning!, /设备标识/)
-  assert.equal(await readFile(deviceFile, 'utf8'), '{}')
-  assert.ok(!JSON.stringify({ read, append, identity }).includes(corrupt))
-  assert.match((await store.read('../secret')).warning!, /损坏或无法读取/)
-  if (process.platform !== 'win32') {
-    await chmod(root, 0o755)
-    assert.ok((await store.device()).warning)
-  }
-})
-
-test('history refuses symbolic links as files or locks without touching the linked file', { skip: process.platform === 'win32' }, async t => {
-  const root = await directory(t)
-  const store = createHistoryStore(root)
-  const other = join(root, 'other-file')
-  const file = join(root, `history-${target}.json`)
-  await writeFile(other, 'do-not-read-or-replace', { mode: 0o600 })
-  await symlink(other, file)
-  assert.match((await store.read(target)).warning!, /损坏或无法读取/)
-  assert.match((await store.append(target, makeRecord())).warning!, /未保存/)
-  await rm(file)
-  await symlink(other, `${file}.lock`)
-  assert.match((await store.append(target, makeRecord())).warning!, /未保存/)
-  await symlink(other, join(root, 'device.json'))
+  const recordsWrite = t.mock.method(domain.table('records'), 'put', async () => { throw new Error(secret) })
+  const failedAppend = await store.append(target, makeRecord())
+  assert.match(failedAppend.warning!, /未保存/)
+  assert.deepEqual(await store.read(target), { records: [] })
+  recordsWrite.mock.restore()
+  const saved = makeRecord()
+  assert.deepEqual(await store.append(target, saved), {})
+  assert.deepEqual(await store.read(target), { records: [saved] })
+  assert.ok(!JSON.stringify({ failedIdentity, failedAppend }).includes(secret))
+  await domain.close()
   assert.match((await store.device()).warning!, /设备标识/)
-  assert.equal(await readFile(other, 'utf8'), 'do-not-read-or-replace')
+  assert.match((await store.read(target)).warning!, /损坏或无法读取/)
+  assert.match((await store.append(target, makeRecord())).warning!, /未保存/)
 })
 
 test('v1 history is encrypted together with data and old client snapshots retain the previous shape', () => {
