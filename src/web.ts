@@ -5,13 +5,15 @@ import { MAX_CREDENTIAL_SELECTION } from './credential-sync.ts'
 import type { ScopeListResult } from './scope-list.ts'
 import { isConflictChoice } from './conflict-plan.ts'
 import type { ConflictChoice, ConflictDifference } from './conflict-plan.ts'
+import type { BackupList } from './backup-store.ts'
+import type { RestoreResult } from './restore.ts'
 
 const PATH = '/api/dsh-settings-sync/run'
 const MAX_BODY_BYTES = 1024
 const MAX_CREDENTIAL_BODY_BYTES = 256 * 1024
 
 function json(res: ServerResponse, status: number,
-  body: ManualSyncResult | { summary: string } | { error: string } | ScopeListResult | { entries: string[] } | { differences: ConflictDifference[] }) {
+  body: ManualSyncResult | { summary: string } | { error: string } | ScopeListResult | { entries: string[] } | { differences: ConflictDifference[] } | BackupList | RestoreResult) {
   if (res.destroyed) return
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -47,10 +49,12 @@ type ListCredentials = (direction: ManualSyncInput['direction'], signal: AbortSi
 type ListSettings = (signal: AbortSignal) => Promise<ScopeListResult> | ScopeListResult
 export type ResolveRequest = { action: 'list' } | { choices: ConflictChoice[]; confirmation?: string }
 export type RunResolve = (input: ResolveRequest, signal: AbortSignal) => Promise<ManualSyncResult | { differences: ConflictDifference[] }>
+export type RestoreRequest = { action: 'list' } | { backupId: string; confirmation?: string }
+export type RunRestore = (input: RestoreRequest, signal: AbortSignal) => Promise<BackupList | RestoreResult>
 
 export function registerSyncRoute(webServer: { register(route: SyncRoute): () => void },
   runSync: RunWebSync, autoStatus?: () => string, listCredentials?: ListCredentials,
-  listSettings?: ListSettings, runResolve?: RunResolve) {
+  listSettings?: ListSettings, runResolve?: RunResolve, runRestore?: RunRestore) {
   return webServer.register({
     kind: 'exact', path: PATH, auth: 'required',
     async handler(req, res) {
@@ -76,6 +80,20 @@ export function registerSyncRoute(webServer: { register(route: SyncRoute): () =>
         const scope = input && typeof input === 'object' && 'scope' in input ? input.scope : undefined
         const action = input && typeof input === 'object' && 'action' in input ? input.action : undefined
         const selection = input && typeof input === 'object' && 'selection' in input ? input.selection : undefined
+        if (direction === 'restore' && runRestore) {
+          const backupId = input && typeof input === 'object' && 'backupId' in input ? input.backupId : undefined
+          if (size > MAX_BODY_BYTES || scope !== undefined || selection !== undefined || (confirmation !== undefined &&
+              (typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)))) {
+            return json(res, 400, { error: '恢复请求格式无效。' })
+          }
+          if (action === 'list' && backupId === undefined && confirmation === undefined) {
+            return json(res, 200, await runRestore({ action: 'list' }, cancellation.signal))
+          }
+          if (action !== undefined || typeof backupId !== 'string' || !/^[a-f0-9]{32}$/.test(backupId)) {
+            return json(res, 400, { error: '恢复请求格式无效。' })
+          }
+          return json(res, 200, await runRestore({ backupId, confirmation }, cancellation.signal))
+        }
         if (direction === 'resolve' && runResolve) {
           const choices = input && typeof input === 'object' && 'choices' in input ? input.choices : undefined
           if (scope !== undefined || selection !== undefined || (confirmation !== undefined &&

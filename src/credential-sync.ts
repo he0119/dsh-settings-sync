@@ -1,6 +1,7 @@
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { DOCUMENT_VERSION, parseCredentialsDocument } from '@deepseek-ai/dsh-credentials-local'
 import type { CredentialsDocument } from '@deepseek-ai/dsh-credentials-local'
+import { createHmac, randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
@@ -14,12 +15,27 @@ const LOCAL_PARSE_ERROR = '无法解析本机凭据文件。请检查文件格�
 const CONFIRMATION_ERROR = '本机凭据文件、远端快照或同步范围已变化。请重新预览。'
 const SYNC_ERROR = '凭据同步未完成。请检查文件权限后重新预览。'
 const SELECTION_ERROR = '凭据选择无效或已不可用。请重新预览。'
-const PATH_ERROR = '凭据文件路径不能使用符号链接，且必须指向普通文件。'
-const UTF8 = new TextDecoder('utf-8', { fatal: true })
+const PATH_ERROR = '凭据文件路径不能使用符号链接或硬链接，且必须指向普通文件。'
+const LOCK_ERROR = '本机凭据文件的写入锁无效。'
+const RESTORE_PARSE_ERROR = '凭据备份格式无效，无法恢复。'
+const BACKUP_ERROR = '无法保存写入前的本机凭据备份，已停止写入。'
+const EMPTY_CREDENTIAL_FILE = `version: ${DOCUMENT_VERSION}\nrefs: {}\nrecords: {}\n`
+// 保留 UTF-8 文件头，备份和比较使用原文本，而不是解析后重排的内容。
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+const revisionSecret = randomBytes(32)
 export const MAX_CREDENTIAL_SELECTION = 128
 
 /** 本机凭据文件里参与合并的两段。 */
 export type CredentialEntries = Pick<CredentialsDocument, 'refs' | 'records'>
+
+/** 仅供宿主写备份使用，不能返回给浏览器。before 为 null 表示文件原来不存在。 */
+export interface CredentialFileChange {
+  before: string | null
+  after: string
+  changed: number
+}
+
+export type BeforeCredentialWrite = (change: CredentialFileChange) => Promise<void> | void
 
 /** 一次凭据搬运的输入。远端那一侧就是整份同步快照里的凭据，不再有单独的加密文件。 */
 export interface CredentialSyncOptions {
@@ -37,6 +53,10 @@ export interface CredentialSyncOptions {
   running?: { current: boolean }
   /** true 时只算计划、不写本机文件；预览阶段用。 */
   dryRun?: boolean
+  /** 确认时使用预览返回的文件版本，下载在持锁后核对。 */
+  expectedRevision?: string
+  /** 真正改写本机文件前，持锁等待宿主保存备份。 */
+  beforeWrite?: BeforeCredentialWrite
   signal?: AbortSignal
 }
 
@@ -44,10 +64,13 @@ export interface CredentialSyncOptions {
 export interface CredentialOutcome {
   summary: string
   edited: boolean
+  counts: { added: number; replaced: number }
   /** 合并之后远端快照里的凭据；上传方向才变化。 */
   saved: SnapshotCredentials
   /** 合并之后本机凭据文件的内容；下载方向才变化。 */
   file?: string
+  /** 宿主使用的文件版本：绑定路径、原文本和文件是否存在。 */
+  revision: string
 }
 
 /** 没有外面传入的摘要写法时，单独用的默认文案。 */
@@ -79,12 +102,12 @@ async function readLocal(filename: string) {
     if (!await checkParents(filename)) return null
     const before = await statIfPresent(filename)
     if (!before) return null
-    if (!before.isFile()) throw new SyncError(PATH_ERROR)
+    if (!before.isFile() || before.nlink !== 1) throw new SyncError(PATH_ERROR)
     // O_NOFOLLOW 挡住 lstat 之后被换成软链的情况；inode 比对兜住不支持它的平台。
     const file = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
     try {
       const stat = await file.stat()
-      if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino) throw new SyncError(PATH_ERROR)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino) throw new SyncError(PATH_ERROR)
       if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
         throw new SyncError('本机凭据文件必须只允许所有者访问。请检查文件权限。')
       }
@@ -115,6 +138,23 @@ function parseLocal(bytes: Buffer | null) {
   } catch {
     throw new SyncError(LOCAL_PARSE_ERROR)
   }
+}
+
+function credentialRevision(filename: string, before: string | null) {
+  // 密钥只在宿主的本轮进程内存在；外部看不到可以离线猜测凭据原值的普通摘要。
+  return createHmac('sha256', revisionSecret).update(JSON.stringify([filename, before])).digest('hex')
+}
+
+async function localState(filename: string) {
+  const bytes = await readLocal(filename)
+  const { text, entries } = parseLocal(bytes)
+  const before = bytes === null ? null : text
+  return { before, text, entries, revision: credentialRevision(filename, before) }
+}
+
+/** 供宿主绑定预览和确认；不返回文件内容，文件不存在与存在空文件的版本不同。 */
+export async function readCredentialFileRevision(filename: string): Promise<string> {
+  return (await localState(resolve(filename))).revision
 }
 
 function toEntries(credentials: SnapshotCredentials): CredentialEntries {
@@ -202,6 +242,143 @@ function checkSignal(signal: AbortSignal | undefined) {
   if (signal?.aborted) throw new SyncError('凭据同步已取消。请重新预览。')
 }
 
+async function checkWriteLock(filename: string) {
+  if (!await checkParents(filename)) throw new SyncError('本机凭据文件所在目录不存在。')
+  const lock = await statIfPresent(`${filename}.lock`)
+  if (lock && (!lock.isFile() || lock.nlink !== 1 || lock.size > 64 ||
+      (process.platform !== 'win32' && (lock.mode & 0o077) !== 0))) throw new SyncError(LOCK_ERROR)
+  return lock
+}
+
+/** 使用 DSH 本地凭据存储的锁；在等待备份写入期间也不能失去这把锁。 */
+async function withCredentialWriteLock<T>(filename: string, signal: AbortSignal | undefined,
+  operation: (checkLock: () => Promise<void>) => Promise<T>): Promise<T> {
+  await checkWriteLock(filename)
+  return withFileLock(filename, async () => {
+    const acquired = await checkWriteLock(filename)
+    if (!acquired) throw new SyncError(LOCK_ERROR)
+    const checkLock = async () => {
+      const current = await checkWriteLock(filename)
+      if (!current || current.dev !== acquired.dev || current.ino !== acquired.ino) throw new SyncError(LOCK_ERROR)
+    }
+    return operation(checkLock)
+  }, { signal, waitMs: 30_000 })
+}
+
+async function commitCredentials(filename: string, change: CredentialFileChange, signal: AbortSignal | undefined,
+  checkLock: () => Promise<void>, beforeWrite: BeforeCredentialWrite | undefined) {
+  const checkCurrent = async () => {
+    checkSignal(signal)
+    await checkLock()
+    if ((await localState(filename)).before !== change.before) throw new SyncError(CONFIRMATION_ERROR)
+  }
+  await checkCurrent()
+  if (beforeWrite) {
+    try {
+      // 副本防止回调改动本轮已经确认的文件内容。
+      await beforeWrite({ ...change })
+    } catch {
+      throw new SyncError(BACKUP_ERROR)
+    }
+    // 不依赖所有外部编辑者都遵守凭据存储的锁：备份完成后再检查一次。
+    await checkCurrent()
+  }
+  checkSignal(signal)
+  await writeFileAtomic(filename, change.after, { mode: 0o600, dirMode: 0o700 })
+  // 仍持写锁，只有完整结果确实落到本机文件之后才返回成功。
+  await checkLock()
+  if ((await localState(filename)).before !== change.after) throw new SyncError(SYNC_ERROR)
+}
+
+function operationError(error: unknown, signal?: AbortSignal): never {
+  if (error instanceof SyncError) throw error
+  checkSignal(signal)
+  throw new SyncError((error as NodeJS.ErrnoException)?.code === 'FILE_LOCK_TIMEOUT'
+    ? '本机凭据文件正在写入。请等写入结束后重新预览。'
+    : SYNC_ERROR)
+}
+
+/** 备份原文只在宿主内传递。原来不存在的文件恢复为有效的空凭据文件。 */
+export interface CredentialRestoreOptions {
+  filename: string
+  before: string | null
+  after: string
+  signal?: AbortSignal
+}
+
+export interface CredentialRestorePlan {
+  edited: boolean
+  changed: number
+  /** 宿主内部用于确认；网页只需 edited 和 changed。 */
+  revision: string
+}
+
+function parseBackupText(text: string) {
+  try {
+    if (typeof text !== 'string' || Buffer.byteLength(text) > MAX_SNAPSHOT_BYTES ||
+        UTF8.decode(Buffer.from(text)) !== text) throw new Error()
+    return parseCredentialsDocument(text, 'backup')
+  } catch {
+    throw new SyncError(RESTORE_PARSE_ERROR)
+  }
+}
+
+function restoreNames(before: CredentialEntries, after: CredentialEntries) {
+  const changed: string[] = []
+  for (const [section, prefix] of [['refs', 'ref:'], ['records', 'record:']] as const) {
+    for (const name of new Set([...before[section].keys(), ...after[section].keys()])) {
+      if (!before[section].has(name) || !after[section].has(name) ||
+          !isDeepStrictEqual(before[section].get(name), after[section].get(name))) changed.push(prefix + name)
+    }
+  }
+  return changed.sort()
+}
+
+async function prepareRestore(options: CredentialRestoreOptions, filename: string, expectedRevision?: string) {
+  checkSignal(options.signal)
+  const target = options.before === null ? EMPTY_CREDENTIAL_FILE : options.before
+  const sourceEntries = parseBackupText(options.after)
+  const targetEntries = parseBackupText(target)
+  const names = restoreNames(sourceEntries, targetEntries)
+  const local = await localState(filename)
+  if (expectedRevision !== undefined && expectedRevision !== local.revision) throw new SyncError(CONFIRMATION_ERROR)
+  const alreadyRestored = local.before === options.before || local.before === target
+  const plan: CredentialRestorePlan = { edited: !alreadyRestored, changed: 0, revision: local.revision }
+  if (alreadyRestored) return { plan, names, target, current: local.before }
+  if (local.before !== options.after) {
+    throw new SyncError(CONFIRMATION_ERROR)
+  }
+  plan.changed = names.length
+  return { plan, names, target, current: local.before }
+}
+
+/** 只计算恢复计划，不写文件或返回凭据值。names 只供宿主核对同步范围。 */
+export async function planRestoreCredentials(options: CredentialRestoreOptions): Promise<CredentialRestorePlan & { names: readonly string[] }> {
+  try {
+    const { plan, names } = await prepareRestore(options, resolve(options.filename))
+    return { ...plan, names }
+  } catch (error) {
+    operationError(error, options.signal)
+  }
+}
+
+/** 在写锁内重新核对备份中的写后原文，拒绝覆盖同步之后的本机改动。 */
+export async function restoreCredentials(options: CredentialRestoreOptions & {
+  expectedRevision?: string; beforeWrite?: BeforeCredentialWrite
+}): Promise<CredentialRestorePlan> {
+  try {
+    const filename = resolve(options.filename)
+    return await withCredentialWriteLock(filename, options.signal, async checkLock => {
+      const { plan, target, current } = await prepareRestore(options, filename, options.expectedRevision)
+      if (plan.edited) await commitCredentials(filename, { before: current, after: target, changed: plan.changed },
+        options.signal, checkLock, options.beforeWrite)
+      return plan
+    })
+  } catch (error) {
+    operationError(error, options.signal)
+  }
+}
+
 /** 读出某个方向的来源端凭据：上传看本机文件，下载看远端快照里的那一份。 */
 export async function readCredentialSource(options: { direction: 'push' | 'pull'; filename: string;
   saved: SnapshotCredentials; signal?: AbortSignal }) {
@@ -233,43 +410,37 @@ export function createCredentialSync(shared?: { current: boolean }) {
       if (direction !== 'push' && direction !== 'pull') throw new SyncError('请选择上传或下载。')
       const selection = normalizeSelection(options.selection)
       const filename = resolve(rawFilename)
-      async function plan(): Promise<CredentialOutcome> {
+      async function plan() {
         checkSignal(signal)
-        const local = await readLocal(filename)
-        const { text, entries: stored } = parseLocal(local)
+        const { before, text, entries: stored, revision } = await localState(filename)
+        if (options.expectedRevision !== undefined && options.expectedRevision !== revision) throw new SyncError(CONFIRMATION_ERROR)
         const remote = toEntries(saved)
         const source = selectEntries(direction === 'push' ? stored : remote, selection)
         const target = direction === 'push' ? remote : stored
         const { added, replaced, edits } = planMerge(source, target)
+        const changed = added + replaced
         const summary = (options.describe ?? defaultDescribe)({ added, replaced })
         const merged = mergeEntries(target, edits)
-        const file = direction === 'push' ? undefined : renderLocal(text, stored, edits)
+        const file = direction === 'push' ? undefined : changed ? renderLocal(text, stored, edits) : text
         if (file !== undefined && Buffer.byteLength(file) > MAX_SNAPSHOT_BYTES) {
           throw new SyncError('合并后的本机凭据文件超过 256 KiB。')
         }
-        return { summary, edited: added + replaced > 0, saved: toCredentials(merged), file }
+        const outcome: CredentialOutcome = { summary, edited: changed > 0, counts: { added, replaced }, saved: toCredentials(merged), file, revision }
+        return { outcome, before, changed }
       }
       if (direction === 'pull') {
         // 写本机文件时，先拿 DSH 本地凭据存储用的那把锁，再确认内容没变。
-        if (!await checkParents(filename)) throw new SyncError('本机凭据文件所在目录不存在。')
-        const lock = await statIfPresent(`${filename}.lock`)
-        if (lock && (!lock.isFile() || lock.size > 64)) throw new SyncError('本机凭据文件的写入锁无效。')
-        return await withFileLock(filename, async () => {
-          const outcome = await plan()
-          if (outcome.file !== undefined && !options.dryRun) {
-            checkSignal(signal)
-            await writeFileAtomic(filename, outcome.file, { mode: 0o600, dirMode: 0o700 })
+        return await withCredentialWriteLock(filename, signal, async checkLock => {
+          const { outcome, before, changed } = await plan()
+          if (outcome.edited && outcome.file !== undefined && !options.dryRun) {
+            await commitCredentials(filename, { before, after: outcome.file, changed }, signal, checkLock, options.beforeWrite)
           }
           return outcome
-        }, { signal, waitMs: 30_000 })
+        })
       }
-      return await plan()
+      return (await plan()).outcome
     } catch (error) {
-      if (error instanceof SyncError) throw error
-      checkSignal(signal)
-      throw new SyncError((error as NodeJS.ErrnoException).code === 'FILE_LOCK_TIMEOUT'
-        ? '本机凭据文件正在写入。请等写入结束后重新预览。'
-        : SYNC_ERROR)
+      operationError(error, signal)
     } finally {
       busy.current = false
     }

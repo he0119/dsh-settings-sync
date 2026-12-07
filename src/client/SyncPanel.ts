@@ -8,6 +8,7 @@ import { scopeSourceLabel } from './locales.ts'
 import type { RemoteStatus, ScopeSource, Translate } from './locales.ts'
 import { SelectionTree } from './SelectionTree.ts'
 import { ConflictPanel } from './ConflictPanel.ts'
+import { RecoveryPanel } from './RecoveryPanel.ts'
 import type { TreeEntry } from './SelectionTree.ts'
 import { prefix, styles } from './styles.ts'
 
@@ -592,5 +593,6 @@ export function SyncPanel({ t, configForm, getCredentials, subscribeCredentials 
     ),
     settingsActions(),
     h(ConflictPanel, { key: auxKey, ...auxProps }),
+    h(RecoveryPanel, { key: `recovery-${auxKey}`, ...auxProps }),
   )
 }

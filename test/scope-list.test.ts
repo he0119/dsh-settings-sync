@@ -39,7 +39,7 @@ interface Harness {
 
 /** 假宿主：仅提供插件要用的三个服务，配置补丁里放一条两个键的条目。 */
 async function harness(sync: { url?: string; localOnly?: string[] } = {}, filename?: string,
-  configs?: Map<string, PatchConfig>): Promise<Harness> {
+  configs?: Map<string, PatchConfig>, documentPath?: string): Promise<Harness> {
   const ctx = new Context()
   for (const name of ['settings', 'configEditor', 'webServer', 'credentials']) ctx.provide(name)
   const credentialProvider = { resolve: async () => ({ value: key.toString('hex'), source: 'test' }) }
@@ -48,6 +48,7 @@ async function harness(sync: { url?: string; localOnly?: string[] } = {}, filena
     credentialProvider, { config: { path: filename } }) : credentialProvider)
   ctx.set('settings', { describe: () => [{ ns: 'demo', secrets: [{ path: ['secret'] }] }] })
   ctx.set('configEditor', {
+    documentPath,
     configuration: () => configs ? [...configs].map(([id, override]) => ({ entry: { options: { id } }, override })) :
       [{ entry: { options: { id: 'demo' } }, override: { enabled: true, name: 'demo-name',
       secret: 'local-secret', computed: { __jsExpr: 'local-expression' } } }],
@@ -297,4 +298,54 @@ test('网页逐项同步可以同时上传一个键、下载另一个键，仅�
   assert.deepEqual(local.get('demo'), { upload: 'local-text', download: 2, secret: 'local-secret', machine: 3 })
   assert.deepEqual(decodeSnapshot(bytes, key).entries.get('demo'), { upload: 'local-text', download: 2, machine: 4 })
   assert.deepEqual((await host.post({ direction: 'resolve', action: 'list' })).body, { differences: [] })
+})
+
+test('真实宿主接口先备份上传和下载，随后通过预览确认恢复', async t => {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'dsh-sync-recovery-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const configs = new Map<string, PatchConfig>([['demo', { value: 2, secret: 'fake-secret' }]])
+  let bytes = encodeSnapshot({ entries: new Map([['demo', { value: 1 }]]), credentials: emptyCredentials() }, key)
+  let writes = 0
+  const fetcher = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (url: string | URL, options?: RequestInit) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetcher(url, options)
+    if (options?.method === 'GET') return new Response(bytes, { status: 200, headers: { etag: `"v${writes}"` } })
+    assert.equal(options?.method, 'PUT')
+    assert.equal(new Headers(options?.headers).get('if-match'), `"v${writes}"`)
+    bytes = Buffer.from(options!.body as Uint8Array); writes++
+    return new Response(null, { status: 204 })
+  })
+  const host = await harness({ url: remoteUrl }, undefined, configs, join(directory, 'cordis.patch.yml'))
+  t.after(() => host.dispose())
+  const list = async () => {
+    const reply = await host.post({ direction: 'restore', action: 'list' })
+    assert.equal(reply.status, 200, JSON.stringify(reply.body))
+    return (reply.body as { backups: { id: string; target: string; direction: string }[] }).backups
+  }
+  async function confirm(request: unknown) {
+    const preview = await host.post(request)
+    assert.equal(preview.status, 200, JSON.stringify(preview.body))
+    const body = preview.body as { confirmation: string }
+    assert.match(body.confirmation, /^[a-f0-9]{64}$/)
+    const result = await host.post({ ...request as object, confirmation: body.confirmation })
+    assert.equal(result.status, 200, JSON.stringify(result.body))
+    return result.body as { applied: string[]; failed?: boolean }
+  }
+  assert.deepEqual(await list(), [])
+  await confirm({ direction: 'push' })
+  assert.deepEqual(decodeSnapshot(bytes, key).entries.get('demo'), { value: 2 })
+  const remote = (await list()).find(item => item.target === 'remote')!
+  assert.ok(remote)
+  await confirm({ direction: 'restore', backupId: remote.id })
+  assert.deepEqual(decodeSnapshot(bytes, key).entries.get('demo'), { value: 1 })
+  await confirm({ direction: 'pull' })
+  assert.deepEqual(configs.get('demo'), { value: 1, secret: 'fake-secret' })
+  const local = (await list()).find(item => item.target === 'local-config')!
+  assert.ok(local)
+  configs.set('demo', { ...configs.get('demo')!, unrelated: true })
+  const restored = await confirm({ direction: 'restore', backupId: local.id })
+  assert.deepEqual(restored.applied, ['demo:value'])
+  assert.equal(restored.failed, undefined)
+  assert.deepEqual(configs.get('demo'), { value: 2, secret: 'fake-secret', unrelated: true })
+  assert.doesNotMatch(JSON.stringify(await list()), /fake-secret/)
 })

@@ -645,3 +645,25 @@ test('没有凭据要处理时预览里不出现凭据那一行', async () => {
   assert.doesNotMatch(preview.summary, /凭据/)
   assert.deepEqual(preview.changed, ['ui-theme:preference'])
 })
+
+test('备份保存失败时停止同步目标写入，预览不生成备份', async () => {
+  for (const direction of ['push', 'pull'] as const) {
+    const { access, written } = fixture({ demo: { value: 1 } })
+    const remote = transport(encodeSnapshot({ entries: new Map([['demo', { value: 2 }]]), credentials: { refs: {}, records: {} } }, key))
+    const sync = createSync(access)
+    let backups = 0
+    const args = { direction, url: 'https://dav.test/settings.bin', key, access, transport: remote.transport,
+      backup: async () => { backups++; throw new SyncError('备份保存失败') } }
+    const preview = await sync(args)
+    assert.equal(backups, 0)
+    if (direction === 'push') await assert.rejects(sync({ ...args, confirmation: preview.confirmation }), /备份保存失败/)
+    else {
+      const result = await sync({ ...args, confirmation: preview.confirmation })
+      assert.match(result.summary, /备份保存失败/)
+      assert.deepEqual(result.applied, [])
+    }
+    assert.equal(backups, 1)
+    assert.equal(remote.state.writes, 0)
+    assert.deepEqual(written, [])
+  }
+})

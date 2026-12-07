@@ -138,6 +138,21 @@ how many, and you sync them by hand.
 - WebDAV must support conditional `PUT` requests; updating an existing file also needs a strong
   ETag (used to mark the file version). When the server redirects, use the final file URL instead.
 
+### Backups and recovery
+
+Before a sync writes anything, it saves a local encrypted backup: the previous remote snapshot for
+uploads, or affected local configuration and credentials for downloads. A failed backup blocks its
+write. Use "Sync backups and recovery" in the plugin detail page to preview and confirm recovery;
+recovery also backs up the current values. Later changes, excluded items, and changes that cannot
+be safely previewed prevent recovery. The first upload has no previous snapshot to restore;
+recovery does not delete the entire remote file. A first-created credentials file is restored to an
+empty credentials document.
+
+Backups use the sync key and stay in a private directory beside the local profile patch. Up to 20
+recent backups are kept, with a 16 MiB total limit and a 2 MiB per-record limit. An older key is
+needed to open backups encrypted with it. Recovery clears the automatic sync baseline; consider
+turning off automatic sync first.
+
 ## Development
 
 Use Node.js 24.22.3 and pnpm 12.23.0. Run `pnpm install` in the repository to install dependencies,
