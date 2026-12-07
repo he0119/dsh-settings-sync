@@ -9,14 +9,16 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { createFileBaselineStore } from './baseline-store.ts'
 import { MissingEntryError, SyncError } from './error.ts'
 import { createCredentialSync, credentialNames, readCredentialSource } from './credential-sync.ts'
-import { localOnlyState, nodeId } from './local-only.ts'
+import { isPrefix, localOnlyState, nodeId, parseRule } from './local-only.ts'
 import { deepEqual, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
 import type { PatchConfig } from './patch-view.ts'
 import { registerSyncRoute } from './web.ts'
+import type { ResolveRequest } from './web.ts'
+import type { ConflictDifference } from './conflict-plan.ts'
 import { decodeSnapshot, emptyCredentials, encryptionKey } from './snapshot.ts'
 import type { SnapshotCredentials } from './snapshot.ts'
 import { createSync } from './sync.ts'
-import type { ManualSyncInput, ManualSyncResult, PatchAccess, SyncChannel, SyncInput } from './sync.ts'
+import type { ManualSyncInput, ManualSyncResult, PatchAccess, ResolveSyncInput, SyncChannel, SyncInput } from './sync.ts'
 import { snapshotUrl, syncDirectoryUrl, webdav } from './webdav.ts'
 import { credentialInScope, scopeCredentialNames } from './sync-scope.ts'
 import { buildScopeList } from './scope-list.ts'
@@ -99,6 +101,15 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       stripWhere(visibleConfig(value, id, secrets), path => !state.isLocalOnly(nodeId([id, ...path])))
   }
 
+  function makeProtection(secrets: Map<string, string[][]>, rules: readonly string[]) {
+    const state = localOnlyState(rules)
+    const parsed = rules.map(parseRule).filter(rule => rule !== undefined)
+    return (id: string, path: readonly string[]) => id === OWN_ENTRY ||
+      state.isLocalOnly(nodeId([id, ...path])) ||
+      parsed.some(rule => !rule.include && isPrefix([id, ...path], rule.segments)) ||
+      (secrets.get(id) ?? []).some(secret => isPrefix(secret, path) || isPrefix(path, secret))
+  }
+
   // 整轮手动同步由外层配置同步锁保护；凭据在锁内运行，不能再次获取同一把锁。
   const busy = { current: false }
   const documentPath = ctx.configEditor.documentPath
@@ -114,10 +125,11 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
   const countsText = ({ added, replaced }: { added: number; replaced: number }) =>
     `凭据：新增 ${added} 项，覆盖同名凭据 ${replaced} 项。`
   function runSync(input: ManualSyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<ManualSyncResult>
+  function runSync(input: ResolveSyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<ManualSyncResult | { differences: ConflictDifference[] }>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly: true): Promise<ScopeListResult>
   function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel): Promise<{ summary: string }>
   async function runSync(input: SyncInput, callerSignal: AbortSignal, channel: SyncChannel, listOnly = false)
-    : Promise<ManualSyncResult | { summary: string } | ScopeListResult> {
+    : Promise<ManualSyncResult | { summary: string } | ScopeListResult | { differences: ConflictDifference[] }> {
     const { direction, confirmation } = input
     const { url: configuredUrl, username: configuredUsername, passwordRef, keyEnv, localOnly } = config.sync
     const ref = passwordRef.get().trim() || 'DSH_SETTINGS_SYNC_PASSWORD'
@@ -199,6 +211,12 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       return buildScopeList(local, localNames, remote, installed, rules, (value, id) => visibleConfig(value, id, secrets))
     }
     const { url, directory, password, key } = await connection()
+    if (direction === 'resolve') {
+      return sync({ ...input, direction, url: url.href, username, transport: webdav(url, { username, password, signal, directory }),
+        key, access: patchAccess(), localOnly: [...localOnly.get()], filter: makeFilter(secrets), baselineFilterIdentity,
+        isProtected: makeProtection(secrets, localOnly.get()), retainRemote: (value, id) => visibleConfig(value, id, secrets),
+        signal, channel, checkActive })
+    }
     /** 这会儿在同步范围里的凭据名字；统一同步只搬这些。 */
     const scopedNames = (saved: SnapshotCredentials) => {
       const state = localOnlyState(localOnly.get())
@@ -251,7 +269,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       if (!config.sync.auto.get()) return '自动同步已关闭。'
       return autoStatus?.target === autoTarget() ? autoStatus.summary : '等待第一次自动检查。'
     }, (direction, signal) => runSync({ scope: 'credentials', direction }, signal, 'web', true),
-    signal => runSync({ direction: 'push', scope: 'settings' }, signal, 'web', true)), 'settings sync web route')
+     signal => runSync({ direction: 'push', scope: 'settings' }, signal, 'web', true),
+     (input: ResolveRequest, signal) => runSync({ direction: 'resolve', ...input }, signal, 'web')), 'settings sync web route')
   })
   ctx.effect(() => {
     const timer = setInterval(async () => {

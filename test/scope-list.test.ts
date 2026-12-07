@@ -257,3 +257,44 @@ test('宿主经网页预览和确认传播最后一个 provider 的删除', asyn
   assert.deepEqual(target.get('demo'), { machine: 'local-only', secret: 'local-secret', computed: { __jsExpr: 'local-expression' } })
   assert.deepEqual(((await download.post(listRequest)).body as ScopeListResult).entries, ['demo:machine'])
 })
+
+test('网页逐项同步可以同时上传一个键、下载另一个键，仅确认后写入', async t => {
+  const local = new Map<string, PatchConfig>([['demo', { upload: 'local-text', download: 1, secret: 'local-secret', machine: 3 }]])
+  let bytes = encodeSnapshot({ entries: new Map([['demo', { upload: 'remote-text', download: 2, secret: 'other-secret', machine: 4 }]]),
+    credentials: emptyCredentials() }, key)
+  let writes = 0
+  const fetcher = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (url: string | URL, options?: RequestInit) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetcher(url, options)
+    if (options?.method === 'GET') return new Response(bytes, { status: 200, headers: { etag: `"v${writes}"` } })
+    assert.equal(options?.method, 'PUT')
+    assert.equal(new Headers(options?.headers).get('if-match'), `"v${writes}"`)
+    bytes = Buffer.from(options!.body as Uint8Array)
+    writes++
+    return new Response(null, { status: 204 })
+  })
+  const host = await harness({ url: remoteUrl, localOnly: ['demo:machine'] }, undefined, local)
+  t.after(() => host.dispose())
+  const before = structuredClone(local.get('demo'))
+  const list = await host.post({ direction: 'resolve', action: 'list' })
+  assert.equal(list.status, 200, JSON.stringify(list.body))
+  const rows = (list.body as { differences: {id:string;path:string[]}[] }).differences
+  assert.deepEqual(rows.map(row => row.path), [['download'], ['upload']])
+  assert.doesNotMatch(JSON.stringify(list.body), /local-text|remote-text|local-secret|other-secret/)
+  const request = { direction: 'resolve', choices: [{ id: 'demo', path: ['upload'], side: 'local' },
+    { id: 'demo', path: ['download'], side: 'remote' }] }
+  const preview = await host.post(request)
+  assert.equal(preview.status, 200, JSON.stringify(preview.body))
+  const result = preview.body as { confirmation: string; changed: string[] }
+  assert.equal(result.changed.length, 2)
+  assert.match(result.confirmation, /^[a-f0-9]{64}$/)
+  assert.equal(writes, 0)
+  assert.deepEqual(local.get('demo'), before)
+  const confirmed = await host.post({ ...request, confirmation: result.confirmation })
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body))
+  assert.equal((confirmed.body as { applied: string[] }).applied.length, 2)
+  assert.equal(writes, 1)
+  assert.deepEqual(local.get('demo'), { upload: 'local-text', download: 2, secret: 'local-secret', machine: 3 })
+  assert.deepEqual(decodeSnapshot(bytes, key).entries.get('demo'), { upload: 'local-text', download: 2, machine: 4 })
+  assert.deepEqual((await host.post({ direction: 'resolve', action: 'list' })).body, { differences: [] })
+})
