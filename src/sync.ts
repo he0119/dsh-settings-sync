@@ -447,7 +447,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       if (!changes.length && !credentialWork) {
         // 没有写入计划就不发确认值，网页直接展示结果。曾有改动的旧确认值也不能继续使用。
         if (confirmation) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
-        return { summary: ['没有需要同步的内容。', keptText].filter(Boolean).join('\n'), changed: [], applied: [] }
+        // 无配置、凭据写入，但可以记录两端已经相同的键，供下次自动检查使用。
+        if (remote) { observe(); await prepare([]) }
+        return { summary: ['没有需要同步的内容。', keptText, warning].filter(Boolean).join('\n'), changed: [], applied: [] }
       }
       if (!confirmation) {
         const action = direction === 'push' ? '上传到远端' : '从远端写到本机'

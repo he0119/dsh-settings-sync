@@ -138,7 +138,7 @@ test('远端完整条目消失不当作删除，重新出现不借用先前基�
   assert.deepEqual(f.local.get('demo'), { v: 1 })
 })
 
-test('手动首次上传、确认无实际改动的相同配置均建立可跨次使用的基准', async t => {
+test('手动首次上传、无实际改动直接返回的相同配置均建立可跨次使用的基准', async t => {
   const f = await fixture(t, { demo: { v: 1 } })
   f.replaceRemote(undefined)
   const sync = f.start()
@@ -152,7 +152,7 @@ test('手动首次上传、确认无实际改动的相同配置均建立可跨�
   const confirmationOnly = f.start()
   const equal = await confirmationOnly(input)
   assert.deepEqual(equal.changed, [])
-  await confirmationOnly({ ...input, confirmation: equal.confirmation })
+  assert.equal(equal.confirmation, undefined)
   f.replaceRemote({ demo: { v: 3 } })
   assert.match((await f.auto()).summary, /上传 0 项，下载 1 项/)
   assert.deepEqual(f.local.get('demo'), { v: 3 })
