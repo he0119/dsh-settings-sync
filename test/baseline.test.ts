@@ -281,6 +281,24 @@ test('状态文件必须私有普通文件，不跟随符号链接', { skip: pro
   await assert.rejects(f.auto(), /读取自动同步基准失败/)
 })
 
+test('手动下载成功后基准保存失败会列出实际已写键并停止后续写入', async t => {
+  const f = await fixture(t, { a: { v: 1 }, b: { v: 1 } }, { a: { v: 2 }, b: { v: 2 } })
+  const persistence = f.store()
+  let writes = 0
+  const failing: BaselineStore = { read: persistence.read, async write(next) {
+    if (++writes > 1) throw new Error('disk failure')
+    await persistence.write(next)
+  } }
+  const sync = f.start(f.access, failing)
+  const args = { ...f.options, direction: 'pull' as const }
+  const preview = await sync(args)
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual(result.applied, ['a:v'])
+  assert.match(result.summary, /保存自动同步基准失败/)
+  assert.deepEqual(f.local.get('a'), { v: 2 })
+  assert.deepEqual(f.local.get('b'), { v: 1 })
+})
+
 test('基准上级私有目录也不能是符号链接', { skip: process.platform === 'win32' }, async t => {
   const f = await fixture(t, { demo: { v: 1 } })
   const target = join(f.root, 'target')

@@ -10,7 +10,7 @@ import { createFileBaselineStore } from './baseline-store.ts'
 import { MissingEntryError, SyncError } from './error.ts'
 import { createCredentialSync, credentialNames, readCredentialSource } from './credential-sync.ts'
 import { isPrefix, localOnlyState, nodeId, parseRule } from './local-only.ts'
-import { stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
+import { deepEqual, stripExpressions, stripPaths, stripWhere } from './patch-view.ts'
 import type { PatchConfig } from './patch-view.ts'
 import { registerSyncRoute } from './web.ts'
 import type { ResolveRequest } from './web.ts'
@@ -61,7 +61,16 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
       async write(id, next) {
         const row = ctx.configEditor.entries().find(candidate => candidate.options.id === id)
         if (row === undefined) throw new MissingEntryError(`本机没有条目「${id}」，这条配置已跳过。`)
-        await ctx.configEditor.editRow(row, () => next as Record<string, unknown>)
+        await ctx.configEditor.editRow(row, (_current, inherited) => {
+          // 宿主会删除与继承值相同的配置补丁；不能把这种非空补丁当成已写入。
+          if (Object.keys(next).length && deepEqual(next, inherited as PatchConfig)) {
+            throw new SyncError('这份配置与本机继承值相同，DSH 无法保留显式补丁。请调整继承配置后重试。')
+          }
+          return next as Record<string, unknown>
+        })
+        if (!deepEqual(patchAccess().read().get(id), next)) {
+          throw new SyncError('写入后本机补丁与预览不一致。请检查实际配置，重新预览。')
+        }
       },
     }
   }
