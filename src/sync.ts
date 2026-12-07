@@ -301,7 +301,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         if (change.id !== id) continue
         applied.push(changeId(change))
       }
-      await onApplied(id, next)
+      try { await onApplied(id, next) } catch (error) {
+        return { applied, skipped, failure: { id, reason: error instanceof SyncError ? error.message : '保存同步基准失败。' } }
+      }
     }
     return { applied, skipped }
   }
@@ -344,6 +346,12 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
         }
       }
     }
+    // 两边分别改了相互重叠的父子路径时，不能互相覆盖并交换成彼此原来的值。
+    for (const up of push) for (const down of pull) {
+      if (!overlaps(up, down)) continue
+      conflictPaths.push(up, down)
+      conflicts.push(changeId(up), changeId(down))
+    }
     // 对象换成标量时，不能顺带覆盖另一边还需要人工确认的子键。
     const eligible = new Set(protectedChanges([...push, ...pull], [...blockedPaths, ...conflictPaths]))
     push = push.filter(change => eligible.has(change))
@@ -366,7 +374,8 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       await commitRemote(merged, push, credentials)
       await onPush(merged)
     }
-    const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${conflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
+    const uniqueConflicts = [...new Set(conflicts)]
+    const notes = uniqueConflicts.length ? `需要手动确认：${uniqueConflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${uniqueConflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
     return { summary: `自动同步上传 ${push.length} 项，下载 ${pull.length} 项。${skippedText}${notes}` }
   }
 
@@ -531,6 +540,13 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
       const credentialText = credentialWorkOf(credentialPlan) ? [credentialPlan!.summary] : []
       const credentialWork = credentialWorkOf(credentialPlan)
       const credentialConfirmation = credentialWork ? JSON.stringify([credentialText, credentialPlan?.revision ?? null]) : ''
+      if (!changes.length && !credentialWork) {
+        // 没有写入计划就不发确认值，网页直接展示结果。曾有改动的旧确认值也不能继续使用。
+        if (confirmation) throw new SyncError('本机配置、凭据或远端文件已变化。请重新预览。')
+        // 无配置、凭据写入，但可以记录两端已经相同的键，供下次自动检查使用。
+        if (remote) { observe(); await prepare([]) }
+        return { summary: ['没有需要同步的内容。', keptText, warning].filter(Boolean).join('\n'), changed: [], applied: [] }
+      }
       if (!confirmation) {
         const action = direction === 'push' ? '上传到远端' : '从远端写到本机'
         const removed = changes.filter(change => change.after === undefined).length
@@ -566,7 +582,10 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }, b
           checkActive?.()
           await commitRemote(merged, changes, appliedPlan?.saved ?? savedCredentials,
             appliedPlan?.counts ? appliedPlan.counts.added + appliedPlan.counts.replaced : Number(credentialWork))
-          await onPush(merged)
+          try { await onPush(merged) } catch (error) {
+            return withCredentials({ summary: `已上传 ${names.length} 项配置。${error instanceof SyncError ? error.message : '保存同步基准失败。'}`,
+              changed: names, applied: names }, credentialWork ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark } : null)
+          }
         }
         return withCredentials({
           summary: (changes.length ? `已上传 ${names.length} 项配置。` : '没有需要同步的配置。') + warning,

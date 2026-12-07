@@ -115,6 +115,19 @@ test('两边同时修改或删除与修改冲突时不自动覆盖，空条目�
   assert.deepEqual(f.remote().get('empty'), {})
 })
 
+test('两端独立新增互相重叠的父子键时不自动交换或覆盖值', async t => {
+  const f = await fixture(t, { demo: {} })
+  await f.auto()
+  f.local.set('demo', { x: 1 })
+  f.replaceRemote({ demo: { x: { y: 2 } } })
+  const status = await f.auto()
+  assert.match(status.summary, /上传 0 项，下载 0 项/)
+  assert.match(status.summary, /需要手动确认：/)
+  assert.match(status.summary, /demo:x.y/)
+  assert.deepEqual(f.local.get('demo'), { x: 1 })
+  assert.deepEqual(f.remote().get('demo'), { x: { y: 2 } })
+})
+
 test('远端完整条目消失不当作删除，重新出现不借用先前基准', async t => {
   const f = await fixture(t, { demo: { v: 1 }, keep: { v: 2 } })
   await f.auto()
@@ -125,7 +138,7 @@ test('远端完整条目消失不当作删除，重新出现不借用先前基�
   assert.deepEqual(f.local.get('demo'), { v: 1 })
 })
 
-test('手动首次上传、确认无实际改动的相同配置均建立可跨次使用的基准', async t => {
+test('手动首次上传、无实际改动直接返回的相同配置均建立可跨次使用的基准', async t => {
   const f = await fixture(t, { demo: { v: 1 } })
   f.replaceRemote(undefined)
   const sync = f.start()
@@ -139,7 +152,7 @@ test('手动首次上传、确认无实际改动的相同配置均建立可跨�
   const confirmationOnly = f.start()
   const equal = await confirmationOnly(input)
   assert.deepEqual(equal.changed, [])
-  await confirmationOnly({ ...input, confirmation: equal.confirmation })
+  assert.equal(equal.confirmation, undefined)
   f.replaceRemote({ demo: { v: 3 } })
   assert.match((await f.auto()).summary, /上传 0 项，下载 1 项/)
   assert.deepEqual(f.local.get('demo'), { v: 3 })
@@ -266,6 +279,24 @@ test('状态文件必须私有普通文件，不跟随符号链接', { skip: pro
   await f.auto()
   await chmod(f.filename, 0o644)
   await assert.rejects(f.auto(), /读取自动同步基准失败/)
+})
+
+test('手动下载成功后基准保存失败会列出实际已写键并停止后续写入', async t => {
+  const f = await fixture(t, { a: { v: 1 }, b: { v: 1 } }, { a: { v: 2 }, b: { v: 2 } })
+  const persistence = f.store()
+  let writes = 0
+  const failing: BaselineStore = { read: persistence.read, async write(next) {
+    if (++writes > 1) throw new Error('disk failure')
+    await persistence.write(next)
+  } }
+  const sync = f.start(f.access, failing)
+  const args = { ...f.options, direction: 'pull' as const }
+  const preview = await sync(args)
+  const result = await sync({ ...args, confirmation: preview.confirmation })
+  assert.deepEqual(result.applied, ['a:v'])
+  assert.match(result.summary, /保存自动同步基准失败/)
+  assert.deepEqual(f.local.get('a'), { v: 2 })
+  assert.deepEqual(f.local.get('b'), { v: 1 })
 })
 
 test('基准上级私有目录也不能是符号链接', { skip: process.platform === 'win32' }, async t => {
