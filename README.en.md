@@ -54,12 +54,12 @@ encryption key.
 - Every entry in this device's patch file syncs by default. Upload once by hand first; automatic
   sync needs a snapshot on the remote side.
 - Automatic sync is off by default. After you enable and save "Automatic sync", DSH checks once a
-  minute while it runs. Keys changed on one side sync automatically; when both sides changed the
+  minute while it runs. Previously matching keys changed or deleted on one side sync automatically; when both sides changed the
   same key, confirm manually. After DSH restarts, the comparison baseline is rebuilt from the keys
   that are the same on both sides, and keys that still differ need manual confirmation.
 - With the plugin enabled, open **Plugins → Sync settings** in the web UI and find "Sync settings".
   Click "Preview upload" or "Preview download", scroll through every configuration key that would
-  change and the credential change counts, then click "Confirm upload" or "Confirm download".
+  be added, changed or deleted and the credential change counts, then click "Confirm upload" or "Confirm download".
   "Cancel" discards the preview.
 ## What gets synced
 
@@ -99,11 +99,17 @@ These never sync:
 
 Entries whose plugin is missing on the target device are skipped during a download and reported;
 the other entries are still written.
-Downloads merge per entry: keys in the snapshot but not on this device are added, and keys on this
-device but not in the snapshot keep their value. Uploads replace only the entries this device has
-and leave the rest of the remote snapshot alone. Marking an entry this-device-only does not delete the copy already in the remote snapshot;
-remove or rewrite that snapshot first if you need the copy gone. The encrypted snapshot can be up
-to 256 KiB.
+For manual sync, the source is authoritative for configuration entries it contains: uploads use
+local configuration, downloads use remote configuration, and a missing in-scope key is deleted
+on the target. For example, removing a model provider on one device and uploading also removes it
+on the other device when it downloads. Deleting the last key leaves an empty entry in the snapshot
+to indicate that its configuration has been cleared. If an entire entry is absent from the source
+(for example, an uninstalled plugin or an older snapshot that never contained it), manual sync keeps
+the target entry. A missing remote snapshot does not trigger local deletions either.
+
+Device-only keys, secret paths, and configuration containing `!!js` expressions remain protected.
+Marking an entry this-device-only does not delete the copy already in the remote snapshot. The
+encrypted snapshot can be up to 256 KiB.
 
 ### Credentials
 
