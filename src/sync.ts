@@ -1,8 +1,8 @@
 import { MissingEntryError, SyncError } from './error.ts'
 import { createHmac, randomBytes } from 'node:crypto'
-import { deepEqual, diffConfig, displayValue, flattenConfig, mergeConfig, setPath } from './patch-view.ts'
+import { deepEqual, diffConfig, displayValue, flattenConfig, hasExpression, pathKey, setPath, splitKey } from './patch-view.ts'
 import type { PatchConfig, PatchValue } from './patch-view.ts'
-import { nodeId } from './local-only.ts'
+import { isPrefix, nodeId } from './local-only.ts'
 import { decodeSnapshot, emptyCredentials, encodeSnapshot } from './snapshot.ts'
 import type { SnapshotCredentials, SnapshotKey } from './snapshot.ts'
 import { requireFileVersion } from './webdav.ts'
@@ -35,7 +35,7 @@ export interface ManualSyncResult {
 }
 
 type AutoSyncResult = { summary: string; credentialsPending?: string[] }
-type Baseline = Map<string, PatchValue>
+type Baseline = Map<string, Map<string, PatchValue | undefined>>
 type Filter = (config: PatchConfig, id: string) => PatchConfig
 
 export interface SyncOptions {
@@ -78,14 +78,14 @@ interface EntryChange {
 /** 预览与结果里代表「凭据」这一项的名字。 */
 const FILE_MARKER = '凭据文件'
 const identity = (config: PatchConfig) => config
-const BASELINE_SEP = '\u001f'
 const MAX_AUTO_CONFLICTS = 20
 
 function filterAll(entries: ReadonlyMap<string, PatchConfig>, filter: Filter) {
   const result = new Map<string, PatchConfig>()
   for (const [id, config] of entries) {
     const next = filter(config, id)
-    if (Object.keys(next).length) result.set(id, next)
+    // 保留远端的空条目标记；普通过滤产生的空对象不需要额外上传。
+    if (Object.keys(next).length || !Object.keys(config).length) result.set(id, next)
   }
   return result
 }
@@ -119,24 +119,40 @@ function changeId({ id, path }: EntryChange) {
   return nodeId([id, ...path])
 }
 
-function planPush(local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>) {
+/** 手动同步以选择的源端为准，但源端没有安装的整个条目不参与删除。 */
+function planManual(destination: ReadonlyMap<string, PatchConfig>, source: ReadonlyMap<string, PatchConfig>,
+  sourceEntries: ReadonlyMap<string, PatchConfig>) {
   const changes: EntryChange[] = []
-  for (const [id, config] of [...local].sort(([left], [right]) => left < right ? -1 : 1)) {
-    for (const change of diffConfig(remote.get(id) ?? {}, config)) {
-      if (change.after !== undefined) changes.push({ id, ...change })
-    }
+  for (const id of [...sourceEntries.keys()].sort()) {
+    for (const change of diffConfig(destination.get(id) ?? {}, source.get(id) ?? {})) changes.push({ id, ...change })
   }
   return changes
 }
 
-function planPull(local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>) {
-  const changes: EntryChange[] = []
-  for (const [id, config] of [...remote].sort(([left], [right]) => left < right ? -1 : 1)) {
-    for (const change of diffConfig(local.get(id) ?? {}, config)) {
-      if (change.after !== undefined) changes.push({ id, ...change })
+type EntryPath = Pick<EntryChange, 'id' | 'path'>
+
+function overlaps(left: EntryPath, right: EntryPath) {
+  return left.id === right.id && (isPrefix(left.path, right.path) || isPrefix(right.path, left.path))
+}
+
+/** 过滤掉的值不是删除；表达式所在的整个顶层子树也不能被当作删除。 */
+function excludedPaths(raw: ReadonlyMap<string, PatchConfig>, filtered: ReadonlyMap<string, PatchConfig>): EntryPath[] {
+  const excluded: EntryPath[] = []
+  for (const [id, config] of raw) {
+    for (const change of diffConfig(config, filtered.get(id) ?? {})) {
+      if (change.after === undefined) excluded.push({ id, path: change.path })
+    }
+    for (const [name, value] of Object.entries(config)) {
+      if (hasExpression(value)) excluded.push({ id, path: [name] })
     }
   }
-  return changes
+  return excluded
+}
+
+/** 值类型变化可能覆盖受保护的子键；这种情况下整组相关变更都不能应用。 */
+function protectedChanges(changes: readonly EntryChange[], excluded: readonly EntryPath[]) {
+  const blocked = changes.filter(change => excluded.some(path => overlaps(change, path)))
+  return changes.filter(change => !blocked.some(path => overlaps(change, path)))
 }
 
 function summarize(changes: readonly EntryChange[]) {
@@ -144,13 +160,20 @@ function summarize(changes: readonly EntryChange[]) {
     `- ${changeId(change)}（${displayValue(change.before)} → ${displayValue(change.after)}）`)
 }
 
-function overlayFor(changes: readonly EntryChange[]) {
-  const overlay = new Map<string, PatchConfig>()
-  for (const { id, path, after } of changes) {
-    const config = overlay.get(id) ?? {}
-    overlay.set(id, setPath(config, path, after))
+/** 直接改目标配置；先删后写，避免对象与标量互换时把新值删掉。 */
+function applyChanges(base: ReadonlyMap<string, PatchConfig>, changes: readonly EntryChange[]) {
+  const updated = new Map<string, PatchConfig>()
+  for (const { id, path, after } of [...changes.filter(change => change.after === undefined),
+    ...changes.filter(change => change.after !== undefined)]) {
+    const config = updated.get(id) ?? base.get(id) ?? {}
+    updated.set(id, setPath(config, path, after))
   }
-  return overlay
+  return updated
+}
+
+function mergeChanges(base: ReadonlyMap<string, PatchConfig>, changes: readonly EntryChange[]) {
+  // 删除条目最后一个键后保留空对象，供下载端识别这是清空配置而非未安装。
+  return new Map([...base, ...applyChanges(base, changes)])
 }
 
 function entryCount(changes: readonly EntryChange[]) {
@@ -171,12 +194,11 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
   const baseline: Baseline = new Map()
 
   async function applyPull(changes: readonly EntryChange[], rawLocal: ReadonlyMap<string, PatchConfig>,
-    remote: ReadonlyMap<string, PatchConfig>, signal?: AbortSignal, checkActive?: () => void): Promise<PullOutcome> {
+    signal?: AbortSignal, checkActive?: () => void): Promise<PullOutcome> {
     const applied: string[] = []
     const skipped: string[] = []
-    const overlay = overlayFor(changes)
-    for (const [id, config] of [...overlay].sort(([left], [right]) => left < right ? -1 : 1)) {
-      const next = mergeConfig(rawLocal.get(id) ?? {}, config) as PatchConfig
+    const updated = applyChanges(rawLocal, changes)
+    for (const [id, next] of [...updated].sort(([left], [right]) => left < right ? -1 : 1)) {
       signal?.throwIfAborted()
       checkActive?.()
       try {
@@ -189,50 +211,71 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
         }
         return { applied, skipped, failure: { id, reason: error instanceof SyncError ? error.message : undefined } }
       }
-      applied.push(...changes.filter(change => change.id === id).map(changeId))
+      for (const change of changes) {
+        if (change.id !== id) continue
+        applied.push(changeId(change))
+        remember(change)
+      }
     }
-    void remote
     return { applied, skipped }
   }
 
-  function fullKey(id: string, path: string) {
-    return `${id}${BASELINE_SEP}${path}`
+  function knownValues(id: string) {
+    let values = baseline.get(id)
+    if (!values) baseline.set(id, values = new Map())
+    return values
+  }
+
+  function remember(change: EntryChange) {
+    knownValues(change.id).set(pathKey(change.path), change.after)
   }
 
   async function autoSync(rawLocal: ReadonlyMap<string, PatchConfig>,
     local: ReadonlyMap<string, PatchConfig>, remote: ReadonlyMap<string, PatchConfig>,
-    retained: ReadonlyMap<string, PatchConfig>,
+    retained: ReadonlyMap<string, PatchConfig>, excluded: readonly EntryPath[],
     transport: SnapshotTransport, snapshot: RemoteSnapshot | null, key: SnapshotKey,
     signal?: AbortSignal, checkActive?: () => void, credentials: SnapshotCredentials = emptyCredentials()): Promise<AutoSyncResult> {
-    const push: EntryChange[] = []
-    const pull: EntryChange[] = []
+    let push: EntryChange[] = []
+    let pull: EntryChange[] = []
     const conflicts: string[] = []
+    const conflictPaths: EntryPath[] = []
+    const blockedPaths = [...excluded]
     let skippedText = ''
-    for (const id of new Set([...local.keys(), ...remote.keys()])) {
+    for (const id of new Set([...local.keys(), ...remote.keys(), ...baseline.keys()])) {
       const left = flattenConfig(local.get(id) ?? {})
       const right = flattenConfig(remote.get(id) ?? {})
-      for (const path of new Set([...left.keys(), ...right.keys()])) {
+      const values = knownValues(id)
+      for (const path of new Set([...left.keys(), ...right.keys(), ...values.keys()])) {
         const localValue = left.get(path)
         const remoteValue = right.get(path)
-        const known = baseline.get(fullKey(id, path))
-        if (deepEqual(localValue, remoteValue)) {
-          if (localValue !== undefined) baseline.set(fullKey(id, path), localValue)
+        const segments = splitKey(path)
+        if (excluded.some(other => overlaps({ id, path: segments }, other))) {
+          values.delete(path)
+          if (!deepEqual(localValue, remoteValue)) blockedPaths.push({ id, path: segments })
           continue
         }
-        const segments = path.split(BASELINE_SEP)
-        if (known === undefined) conflicts.push(nodeId([id, ...segments]))
-        else if (deepEqual(remoteValue, known)) push.push({ id, path: segments, before: remoteValue, after: localValue })
-        else if (deepEqual(localValue, known)) pull.push({ id, path: segments, before: localValue, after: remoteValue })
-        else conflicts.push(nodeId([id, ...segments]))
+        const known = values.get(path)
+        if (deepEqual(localValue, remoteValue)) {
+          values.set(path, localValue)
+          continue
+        }
+        if (values.has(path) && deepEqual(remoteValue, known) && rawLocal.has(id)) push.push({ id, path: segments, before: remoteValue, after: localValue })
+        else if (values.has(path) && deepEqual(localValue, known)) pull.push({ id, path: segments, before: localValue, after: remoteValue })
+        else {
+          conflicts.push(nodeId([id, ...segments]))
+          conflictPaths.push({ id, path: segments })
+        }
       }
     }
+    // 对象换成标量时，不能顺带覆盖另一边还需要人工确认的子键。
+    const eligible = new Set(protectedChanges([...push, ...pull], [...blockedPaths, ...conflictPaths]))
+    push = push.filter(change => eligible.has(change))
+    pull = pull.filter(change => eligible.has(change))
     if (pull.length) {
-      const { applied, skipped, failure } = await applyPull(pull, rawLocal, remote, signal, checkActive)
+      const { skipped, failure } = await applyPull(pull, rawLocal, signal, checkActive)
       if (failure) {
         throw new SyncError(`自动下载在「${failure.id}」处中断。${failure.reason ?? '请检查本机配置。'}`)
       }
-      for (const change of pull) if (change.after !== undefined) baseline.set(fullKey(change.id, change.path.join(BASELINE_SEP)), change.after)
-      void applied
       if (skipped.length) {
         skippedText = `跳过 ${skipped.length} 个本机没有的条目：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? ' 等' : ''}。`
       }
@@ -240,13 +283,10 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
     if (push.length) {
       signal?.throwIfAborted()
       checkActive?.()
-      const merged = new Map(retained)
-      for (const [id, config] of overlayFor(push)) {
-        merged.set(id, mergeConfig(retained.get(id) ?? {}, config) as PatchConfig)
-      }
+      const merged = mergeChanges(retained, push)
       // 自动同步只搬配置，快照里的凭据原样带过去。
       await transport.write(encodeSnapshot({ entries: merged, credentials }, key), snapshot)
-      for (const change of push) if (change.after !== undefined) baseline.set(fullKey(change.id, change.path.join(BASELINE_SEP)), change.after)
+      for (const change of push) remember(change)
     }
     const notes = conflicts.length ? `需要手动确认：${conflicts.slice(0, MAX_AUTO_CONFLICTS).join('、')}${conflicts.length > MAX_AUTO_CONFLICTS ? ' 等' : ''}。` : ''
     return { summary: `自动同步上传 ${push.length} 项，下载 ${pull.length} 项。${skippedText}${notes}` }
@@ -267,32 +307,35 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       const remote = await transport.read()
       signal?.throwIfAborted()
       const decoded = remote ? decodeSnapshot(remote.bytes, key) : undefined
-      const filtered = decoded ? filterAll(decoded.entries, filter) : new Map<string, PatchConfig>()
-      const retained = decoded ? filterAll(decoded.entries, retainRemote) : new Map<string, PatchConfig>()
+      const rawRemote = decoded?.entries ?? new Map<string, PatchConfig>()
+      const saved = filterAll(rawRemote, filter)
+      const retained = filterAll(rawRemote, retainRemote)
       const savedCredentials = decoded?.credentials ?? emptyCredentials()
-      const saved = filtered
+      const excluded = [...excludedPaths(rawLocal, local), ...excludedPaths(rawRemote, saved)]
       const scope = createHmac('sha256', confirmationSecret)
         .update(JSON.stringify([url, username, localOnly])).update(key).digest('hex')
       if (scope !== target) {
         target = scope
         baseline.clear()
       }
+      // 快照消失后可能由另一台设备重新创建，旧基准不能用来判定新快照中的缺失是删除。
+      if (!remote) baseline.clear()
       if (direction === 'auto') {
         if (!remote) return { summary: '远端还没有配置快照。请先在一台设备上传。', changed: [], applied: [] }
-        const result = await autoSync(rawLocal, local, saved, retained, transport, remote, key, signal, checkActive, savedCredentials)
+        const result = await autoSync(rawLocal, local, saved, retained, excluded, transport, remote, key, signal, checkActive, savedCredentials)
         const pending = pendingCredentials === undefined ? [] : await pendingCredentials()
         const note = pending.length
           ? `另有 ${pending.length} 项凭据有变化，凭据只随手动同步搬运，请在同步范围里处理。`
           : ''
         return { summary: result.summary + note, ...pending.length ? { credentialsPending: pending } : {} }
       }
-      const changes = direction === 'push' ? planPush(local, saved) : planPull(local, saved)
+      const changes = protectedChanges(direction === 'push' ? planManual(saved, local, rawLocal) : planManual(local, saved, rawRemote), excluded)
       const names = changes.map(changeId)
-      const kept = direction === 'pull' ? [...rawLocal.keys()].filter(id => !saved.has(id)) : []
+      const kept = direction === 'pull' ? [...local].filter(([id, value]) => !rawRemote.has(id) && Object.keys(value).length).map(([id]) => id) : []
       const keptText = kept.length ? `本机有 ${kept.length} 个条目不在远端快照里，保持本机配置：${kept.slice(0, 5).join('、')}${kept.length > 5 ? ' 等' : ''}。` : ''
       const token = createHmac('sha256', confirmationSecret)
         .update(JSON.stringify([channel, direction, url, username, localOnly,
-          [...rawLocal].sort(), [...local].sort(), remote?.etag ?? null]))
+          [...rawLocal].sort(), [...local].sort(), changes, remote?.etag ?? null]))
         .update(remote?.bytes ?? Buffer.alloc(0))
         .digest('hex')
       // 先在 dryRun 里算一遍凭据计划：它只读不写，写文件等到确认之后。
@@ -309,8 +352,9 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       }
       if (!confirmation) {
         const action = direction === 'push' ? '上传到远端' : '从远端写到本机'
+        const removed = changes.filter(change => change.after === undefined).length
         const configLine = changes.length
-          ? `将${action} ${changes.length} 项配置，涉及 ${entryCount(changes)} 个条目。`
+          ? `将${action} ${changes.length} 项配置，涉及 ${entryCount(changes)} 个条目。${removed ? `其中 ${removed} 项将被删除。` : ''}`
           : '没有需要同步的配置。'
         const parts = [configLine, ...changes.length ? summarize(changes) : [], keptText,
           ...credentialWork ? credentialText : []]
@@ -329,13 +373,13 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
       const appliedPlan = credentials === undefined ? null : await credentials({ direction, signal, dryRun: false })
       if (direction === 'push') {
         requireFileVersion(remote)
-        const merged = new Map(retained)
-        for (const [id, config] of local) merged.set(id, mergeConfig(retained.get(id) ?? {}, config) as PatchConfig)
+        const merged = mergeChanges(retained, changes)
         // 上传时只要配置或凭据有一边要动，就重写整份快照。
         if (changes.length || credentialWorkOf(appliedPlan)) {
           signal?.throwIfAborted()
           await transport.write(encodeSnapshot({ entries: merged, credentials: appliedPlan?.saved ?? savedCredentials }, key), remote)
         }
+        for (const change of changes) remember(change)
         return withCredentials({
           summary: changes.length ? `已上传 ${names.length} 项配置。` : '没有需要同步的配置。',
           changed: names, applied: names,
@@ -345,7 +389,7 @@ export function createSync(access: PatchAccess, shared?: { current: boolean }) {
         ? { summary: credentialText.join('\n'), changed: credentialMark, applied: credentialMark }
         : null
       if (changes.length) {
-        const { applied, skipped, failure } = await applyPull(changes, rawLocal, saved, signal, checkActive)
+        const { applied, skipped, failure } = await applyPull(changes, rawLocal, signal, checkActive)
         const skippedText = skipped.length
           ? `本机没有 ${skipped.length} 个条目，已跳过：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? ' 等' : ''}。`
           : ''

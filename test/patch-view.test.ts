@@ -40,6 +40,10 @@ test('setPath writes a leaf without touching siblings', () => {
   const next = setPath({ a: { b: 1 }, c: 2 }, ['a', 'd'], 3)
   assert.deepEqual(next, { a: { b: 1, d: 3 }, c: 2 })
   assert.deepEqual(setPath({ a: 1 }, ['a'], undefined), {})
+  assert.deepEqual(setPath({ providers: { old: { models: [] }, keep: true } }, ['providers', 'old', 'models'], undefined),
+    { providers: { keep: true } })
+  assert.deepEqual(setPath({ providers: { old: { models: [] } } }, ['providers', 'old', 'models'], undefined), {})
+  assert.deepEqual(setPath({ a: 1 }, ['a', 'missing'], undefined), { a: 1 })
 })
 
 test('previews describe values without printing text bodies', () => {

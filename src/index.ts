@@ -48,7 +48,8 @@ export function apply(ctx: Context, config: ReturnType<typeof Config>) {
           const id = entry.options.id
           if (id === OWN_ENTRY) continue
           const value = override as PatchConfig
-          if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length === 0) continue
+          // 空配置也代表本机有这个条目，删除最后一个键时才能区分「没有配置」和「没有安装」。
+          if (!value || typeof value !== 'object' || Array.isArray(value)) continue
           entries.set(id, structuredClone(value) as PatchConfig)
         }
         return entries

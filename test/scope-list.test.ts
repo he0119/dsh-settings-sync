@@ -38,7 +38,8 @@ interface Harness {
 }
 
 /** 假宿主：仅提供插件要用的三个服务，配置补丁里放一条两个键的条目。 */
-async function harness(sync: { url?: string; localOnly?: string[] } = {}, filename?: string): Promise<Harness> {
+async function harness(sync: { url?: string; localOnly?: string[] } = {}, filename?: string,
+  configs?: Map<string, PatchConfig>): Promise<Harness> {
   const ctx = new Context()
   for (const name of ['settings', 'configEditor', 'webServer', 'credentials']) ctx.provide(name)
   const credentialProvider = { resolve: async () => ({ value: key.toString('hex'), source: 'test' }) }
@@ -47,10 +48,14 @@ async function harness(sync: { url?: string; localOnly?: string[] } = {}, filena
     credentialProvider, { config: { path: filename } }) : credentialProvider)
   ctx.set('settings', { describe: () => [{ ns: 'demo', secrets: [{ path: ['secret'] }] }] })
   ctx.set('configEditor', {
-    configuration: () => [{ entry: { options: { id: 'demo' } }, override: { enabled: true, name: 'demo-name',
+    configuration: () => configs ? [...configs].map(([id, override]) => ({ entry: { options: { id } }, override })) :
+      [{ entry: { options: { id: 'demo' } }, override: { enabled: true, name: 'demo-name',
       secret: 'local-secret', computed: { __jsExpr: 'local-expression' } } }],
-    entries: () => [{ options: { id: 'demo' } }, { options: { id: 'empty-plugin' } }],
-    editRow: () => assert.fail('列范围不能写本机'),
+    entries: () => (configs ? [...configs.keys()] : ['demo', 'empty-plugin']).map(id => ({ options: { id } })),
+    editRow: async (row: { options: { id: string } }, change: () => PatchConfig) => {
+      assert.ok(configs, '列范围不能写本机')
+      configs.set(row.options.id, change())
+    },
   })
   let route: SyncRoute | undefined
   ctx.set("webServer", {
@@ -206,4 +211,49 @@ test('本机独有凭据按同步范围上传，排除项留在本机', async t 
   assert.equal(writes, 1)
   assert.deepEqual(decodeSnapshot(bytes!, key).credentials.refs, { LOCAL_REF: 'fake-local' })
   assert.equal(await readFile(filename, 'utf8'), local)
+})
+
+test('宿主经网页预览和确认传播最后一个 provider 的删除', async t => {
+  const provider = { models: [{ id: 'old-model' }], baseUrl: 'https://old.example.test' }
+  const original = { providers: { old: provider } }
+  const source = new Map<string, PatchConfig>([['demo', {}]])
+  const target = new Map<string, PatchConfig>([['demo', { ...original, machine: 'local-only', secret: 'local-secret',
+    computed: { __jsExpr: 'local-expression' } }]])
+  const before = structuredClone(target.get('demo'))
+  let bytes = encodeSnapshot({ entries: new Map([['demo', original]]), credentials: emptyCredentials() }, key)
+  let writes = 0
+  const fetcher = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (url: string | URL, options?: RequestInit) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetcher(url, options)
+    assert.equal(String(url), `${remoteUrl}dsh-settings-sync/dsh-settings.bin`)
+    if (options?.method === 'GET') return new Response(bytes, { status: 200, headers: { etag: `"v${writes}"` } })
+    assert.equal(options?.method, 'PUT')
+    assert.equal(new Headers(options?.headers).get('if-match'), `"v${writes}"`)
+    bytes = Buffer.from(options!.body as Uint8Array)
+    writes++
+    return new Response(null, { status: 204 })
+  })
+  const upload = await harness({ url: remoteUrl }, undefined, source)
+  t.after(() => upload.dispose())
+  const download = await harness({ url: remoteUrl, localOnly: ['demo:machine'] }, undefined, target)
+  t.after(() => download.dispose())
+  const deleted = ['demo:providers.old.baseUrl', 'demo:providers.old.models']
+  for (const [host, direction] of [[upload, 'push'], [download, 'pull']] as const) {
+    const request = { direction, scope: 'settings' }
+    const preview = await host.post(request)
+    assert.equal(preview.status, 200, JSON.stringify(preview.body))
+    const result = preview.body as { summary: string; changed: string[]; confirmation: string }
+    assert.deepEqual(result.changed, deleted)
+    assert.match(result.summary, /其中 2 项将被删除/)
+    assert.doesNotMatch(JSON.stringify(result), /old\.example|old-model|local-secret|local-expression/)
+    assert.equal(writes, direction === 'push' ? 0 : 1)
+    assert.deepEqual(target.get('demo'), before)
+    const confirmed = await host.post({ ...request, confirmation: result.confirmation })
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body))
+    assert.deepEqual((confirmed.body as { applied: string[] }).applied, deleted)
+  }
+  assert.deepEqual(decodeSnapshot(bytes, key).entries.get('demo'), {})
+  assert.equal(writes, 1)
+  assert.deepEqual(target.get('demo'), { machine: 'local-only', secret: 'local-secret', computed: { __jsExpr: 'local-expression' } })
+  assert.deepEqual(((await download.post(listRequest)).body as ScopeListResult).entries, ['demo:machine'])
 })

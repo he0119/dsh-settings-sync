@@ -132,6 +132,10 @@ export function mergeConfig(base: PatchValue | undefined, overlay: PatchValue): 
 export function setPath(config: PatchConfig, path: readonly string[], value: PatchValue | undefined): PatchConfig {
   const result = cloneValue(config) as PatchConfig
   if (!path.length) return result
+  if (value === undefined) {
+    removeAt(result, path)
+    return result
+  }
   let parent = result
   for (const key of path.slice(0, -1)) {
     const child = parent[key]
@@ -139,8 +143,7 @@ export function setPath(config: PatchConfig, path: readonly string[], value: Pat
     parent = parent[key] as PatchConfig
   }
   const leaf = path.at(-1) as string
-  if (value === undefined) Reflect.deleteProperty(parent, leaf)
-  else parent[leaf] = cloneValue(value)
+  parent[leaf] = cloneValue(value)
   return result
 }
 
